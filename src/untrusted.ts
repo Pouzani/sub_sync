@@ -1,6 +1,6 @@
-// Helpers for data from outside: JSON bodies, upstream answers, saved files.
+// Helpers for data from outside: JSON bodies, upstream answers, saved files, caught errors.
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
@@ -12,4 +12,10 @@ export function fieldsOf(value: unknown): Record<string, unknown> {
 // Array.isArray alone would make every entry `any`.
 export function isList(value: unknown): value is unknown[] {
   return Array.isArray(value);
+}
+
+/** The code of a Node.js error, such as ENOENT. */
+export function errorCode(error: unknown): string | undefined {
+  const { code } = fieldsOf(error);
+  return typeof code === 'string' ? code : undefined;
 }

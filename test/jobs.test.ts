@@ -4,17 +4,16 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import type { ExecFileException } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Job, Timing } from '../src/api-types';
-import { createJobs, JobError } from '../src/jobs';
+import { JobError } from '../src/job-errors';
+import { createJobs } from '../src/jobs';
 import type { JobOptions } from '../src/jobs';
-import { ROOT } from '../src/paths';
-import { formatTime, serialize } from '../src/srt';
+import { serialize } from '../src/srt';
 import { apply } from '../src/timing';
-import type { Cue, JobInput, JobRunner } from '../src/types';
+import type { JobInput, JobRunner } from '../src/types';
+import { listen, makeFilm, missingFfmpeg, missingForAutoSync, tempDir, worst } from './helpers';
 
 const LINK = 'http://127.0.0.1:11470/SECRETHASH/3?token=SECRETTOKEN';
 const SRT = serialize([{ start: 1, end: 2, text: 'مرحبا' }, { start: 4, end: 6, text: 'Bonjour' }]);
@@ -32,7 +31,7 @@ type ToolName = 'ffprobe' | 'ffmpeg' | 'python';
 type SetupOptions = Partial<Omit<JobOptions, ToolName> & Record<ToolName, string | null>>;
 
 function setup(t: TestContext, { ffprobe = PROBE_OK, ffmpeg = FFMPEG_OK, python = SYNC_OK, onResult, ...options }: SetupOptions = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'subsync-test-'));
+  const root = tempDir(t);
   const tmpRoot = path.join(root, 'tmp');
   const pids = path.join(root, 'pids');
   fs.mkdirSync(tmpRoot);
@@ -54,14 +53,14 @@ function setup(t: TestContext, { ffprobe = PROBE_OK, ffmpeg = FFMPEG_OK, python 
     killGraceMs: 200,
     ...options,
   });
-  t.after(() => {
-    jobs.stopAll();
-    fs.rmSync(root, { recursive: true, force: true });
-  });
+  t.after(() => jobs.stopAll());
+  const started = () => fs.readFileSync(pids, 'utf8').trim().split('\n').map(Number);
   return {
     jobs, results, logs, root, tmpRoot, tool,
     start: (extra?: Partial<JobInput>) => jobs.start({ subId: 's1', srt: SRT, url: LINK, ...extra }),
-    pids: () => fs.readFileSync(pids, 'utf8').trim().split('\n').map(Number),
+    pids: started,
+    /** Waits for a fake tool that writes down its processes. */
+    toolStarted: (processes = 2) => until(() => fs.existsSync(pids) && started().length === processes, 'the tool to start'),
     clean: () => fs.readdirSync(tmpRoot).length === 0,
   };
 }
@@ -259,7 +258,7 @@ for (const [stage, tool] of STAGES) {
   test(`cancel while ${stage} ends the tool and its children`, async (t) => {
     const env = setup(t, { [tool]: HANG });
     const { id } = await env.start();
-    await until(() => fs.existsSync(path.join(env.root, 'pids')) && env.pids().length === 2, 'the tool to start');
+    await env.toolStarted();
     const pids = env.pids();
     assert.ok(pids.every(isRunning));
     assert.equal(current(env.jobs).stage, stage);
@@ -275,7 +274,7 @@ for (const [stage, tool] of STAGES) {
 test('a tool that ignores the first signal is killed', async (t) => {
   const env = setup(t, { ffmpeg: STUBBORN });
   const { id } = await env.start();
-  await until(() => fs.existsSync(path.join(env.root, 'pids')) && env.pids().length === 2, 'the tool to start');
+  await env.toolStarted();
   env.jobs.cancel(id);
   await sleep(50);
   assert.ok(env.pids().some(isRunning), 'the test tool really ignores SIGTERM');
@@ -286,7 +285,7 @@ test('a tool that ignores the first signal is killed', async (t) => {
 test('a result that arrives after cancel is not applied', async (t) => {
   const env = setup(t, { python: `trap '${SYNC_OK.replaceAll("'", `'"'"'`)}; exit 0' TERM; echo $$ > "$PIDS"; while :; do sleep 0.05; done`, killGraceMs: 3000 });
   const { id } = await env.start();
-  await until(() => fs.existsSync(path.join(env.root, 'pids')), 'the tool to start');
+  await env.toolStarted(1);
   env.jobs.cancel(id);
   await until(env.clean, 'the folder to go');
   await sleep(50);
@@ -309,7 +308,7 @@ test('a job that takes too long is stopped', async (t) => {
 test('stopAll ends everything before it returns', async (t) => {
   const env = setup(t, { ffmpeg: STUBBORN });
   await env.start();
-  await until(() => fs.existsSync(path.join(env.root, 'pids')) && env.pids().length === 2, 'the tool to start');
+  await env.toolStarted();
   env.jobs.stopAll();
   assert.ok(env.clean());
   assert.equal(current(env.jobs).status, 'cancelled');
@@ -346,8 +345,7 @@ test('a tool that disappears after the check is reported', async (t) => {
 
 test('folders of a crashed SubSync are removed, others are kept', (t) => {
   const dead = spawnSync(process.execPath, ['-e', '']).pid;
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'subsync-test-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = tempDir(t);
   const stay = [`subsync-job-${process.pid}-aaaaaa`, `subsync-job-${dead}-toolong1`, 'subsync-job-notes', `other-${dead}-aaaaaa`];
   for (const name of [...stay, `subsync-job-${dead}-aaaaaa`]) {
     fs.mkdirSync(path.join(root, name));
@@ -361,65 +359,18 @@ test('folders of a crashed SubSync are removed, others are kept', (t) => {
 
 // ---- Real tools ----
 
-const has = (command: string, args: string[]) => spawnSync(command, args).status === 0;
-const PYTHON = process.env.SUBSYNC_PYTHON || path.join(ROOT, '.venv', 'bin', 'python');
-const voice = has('espeak-ng', ['--version']) ? 'espeak-ng' : process.platform === 'darwin' && fs.existsSync('/usr/bin/say') ? 'say' : null;
-const noFfmpeg = !has('ffmpeg', ['-version']) || !has('ffprobe', ['-version'])
-  ? 'ffmpeg and ffprobe are not installed' : false;
-const noSync = noFfmpeg || (!has(PYTHON, ['-c', 'import ffsubsync']) && 'ffsubsync is not installed (set SUBSYNC_PYTHON)')
-  || (!voice && 'no speech tool: needs espeak-ng or macOS say');
-
-const SENTENCES = ['Why would anyone want to live out here?', 'I did not think you would come back.', 'Close the door.',
-  'Where did you put the keys to the old car this morning?', 'Good morning.', 'We should leave before the rain starts, or stay all night.',
-  'Nobody told me about it.', 'She said the train was late again, and I believed her.', 'Run!', 'There is nothing left to say about that evening.'];
-
-async function serve(t: TestContext, handler: http.RequestListener) {
-  const server = http.createServer(handler);
-  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
-  t.after(() => { server.close(); server.closeAllConnections(); });
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-  return `http://127.0.0.1:${address.port}`;
-}
-
 function realJobs(t: TestContext, options: Partial<JobOptions> = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'subsync-test-'));
+  const root = tempDir(t);
   const results: Timing[] = [];
-  const jobs = createJobs({ onResult: (_id, result) => { results.push(result); }, python: PYTHON, tmpRoot: root, ...options });
-  t.after(() => {
-    jobs.stopAll();
-    fs.rmSync(root, { recursive: true, force: true });
-  });
+  const jobs = createJobs({ onResult: (_id, result) => { results.push(result); }, tmpRoot: root, ...options });
+  t.after(() => jobs.stopAll());
   return { jobs, results, root };
 }
 
-test('real tools: speech in the second audio track fixes a shifted and a stretched subtitle', { skip: noSync }, async (t) => {
-  assert.ok(voice);
+test('real tools: speech in the second audio track fixes a shifted and a stretched subtitle', { skip: missingForAutoSync() }, async (t) => {
   const { jobs, results, root } = realJobs(t);
-  const RATE = 16000;
-  const media = fs.mkdtempSync(path.join(os.tmpdir(), 'subsync-test-'));
-  t.after(() => fs.rmSync(media, { recursive: true, force: true }));
-  const spoken = SENTENCES.map((text, i) => {
-    const file = path.join(media, `${i}.wav`);
-    execFileSync(voice, voice === 'say' ? ['-o', file, '--data-format=LEI16@16000', text] : ['-w', file, text]);
-    return execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-ac', '1', '-ar', String(RATE), '-f', 's16le', '-']);
-  });
-  const parts: Buffer[] = [];
-  const truth: Cue[] = [];
-  let at = 0;
-  const add = (pcm: Buffer) => { parts.push(pcm); at += pcm.length / 2 / RATE; };
-  for (let i = 0; at < 100; i += 1) {
-    add(Buffer.alloc(2 * Math.round(RATE * (0.5 + ((i * 7) % 11) * 0.35))));
-    const start = at;
-    add(spoken[(i * 3) % spoken.length]);
-    truth.push({ start, end: at, text: `سطر ${i} ${formatTime(start)}` });
-  }
-  const pcm = path.join(media, 'speech.pcm');
-  const video = path.join(media, 'video.mkv');
-  fs.writeFileSync(pcm, Buffer.concat(parts));
-  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=160x90:r=5', '-f', 'lavfi', '-i', 'sine=300',
-    '-f', 's16le', '-ar', String(RATE), '-ac', '1', '-i', pcm, '-map', '0', '-map', '1', '-map', '2', '-t', String(at), '-c:a', 'aac', video]);
-  const base = await serve(t, (_req, res) => {
+  const { video, truth } = makeFilm(tempDir(t), { length: 100, decoyTrack: true, label: (i) => `سطر ${i}` });
+  const { base } = await listen(t, (_req, res) => {
     res.setHeader('Content-Length', fs.statSync(video).size);
     fs.createReadStream(video).pipe(res);
   });
@@ -431,7 +382,7 @@ test('real tools: speech in the second audio track fixes a shifted and a stretch
     assert.equal(job.status, 'done', JSON.stringify(job.error));
     const result = results.at(-1);
     assert.ok(result);
-    const residual = Math.max(...apply(apply(truth, wrong), result).map((cue, i) => Math.abs(cue.start - truth[i].start)));
+    const residual = worst(apply(apply(truth, wrong), result), truth);
     t.diagnostic(`shift ${wrong.b} s, speed ${wrong.a.toFixed(4)}: residual ${residual.toFixed(3)} s`);
     assert.ok(residual < 0.5, `residual ${residual}`);
   }
@@ -442,15 +393,14 @@ test('real tools: speech in the second audio track fixes a shifted and a stretch
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
-test('real tools: a playlist cannot open local files, and bad servers are explained', { skip: noFfmpeg }, async (t) => {
-  const media = fs.mkdtempSync(path.join(os.tmpdir(), 'subsync-test-'));
-  t.after(() => fs.rmSync(media, { recursive: true, force: true }));
+test('real tools: a playlist cannot open local files, and bad servers are explained', { skip: missingFfmpeg() }, async (t) => {
+  const media = tempDir(t);
   const segment = path.join(media, 'segment.ts');
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=300', '-t', '60', '-c:a', 'mp2', segment]);
   const bytes = fs.readFileSync(segment);
   const playlist = (uri: string) => `#EXTM3U\n#EXT-X-TARGETDURATION:60\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:60,\n${uri}\n#EXT-X-ENDLIST\n`;
   let drops = 0;
-  const base = await serve(t, (req, res) => {
+  const { base } = await listen(t, (req, res) => {
     const from = Number(/bytes=(\d+)-/.exec(req.headers.range ?? '')?.[1] ?? 0);
     const half = Math.floor(bytes.length / 2);
     const part = () => {

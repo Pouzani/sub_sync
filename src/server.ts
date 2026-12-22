@@ -1,18 +1,26 @@
 import type { Server } from 'node:http';
 import path from 'node:path';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
-import { createAddonRouter } from './addon';
+import { ADDON_ID, createAddonRouter } from './addon';
+import type { Cue } from './api-types';
 import { createApi } from './api';
+import { UNEXPECTED } from './errors';
 import { createJobs } from './jobs';
+import { createOriginals } from './originals';
 import { ROOT } from './paths';
 import { createSource, SourceError, type Source } from './source';
 import { parse, serialize } from './srt';
 import { Store, type Release } from './store';
 import { apply } from './timing';
-import type { Cue, JobHooks, JobRunner, Log } from './types';
-import { fieldsOf } from './untrusted';
+import type { JobHooks, JobRunner, Log } from './types';
+import { errorCode, fieldsOf } from './untrusted';
 
 const HOST = '127.0.0.1';
+const addressOf = (port: number): string => `http://${HOST}:${port}`;
+
+function sendText(res: Response, status: number, text: string): void {
+  res.status(status).type('text').send(text);
+}
 
 // Lines pushed completely before the start would otherwise flash at 0:00.
 function visible(cues: Cue[]): Cue[] {
@@ -20,7 +28,7 @@ function visible(cues: Cue[]): Cue[] {
   return shown.length > 0 ? shown : cues;
 }
 
-export interface AppOptions {
+interface AppOptions {
   port: number;
   dataDir: string;
   source?: Source;
@@ -32,7 +40,7 @@ export interface AppOptions {
 export function createApp({ port, dataDir, source = createSource(), jobs: makeJobs = createJobs, log = console.log }: AppOptions): Express {
   const app = express();
   const store = new Store(dataDir);
-  const downloads = new Map<string, Promise<string>>(); // subtitle id -> download in progress
+  const loadOriginal = createOriginals(store, source, log);
   const jobReleases = new Map<string, Release | undefined>(); // subtitle id -> release its last job listened to
   const served = new Map<string, number>(); // subtitle id -> revision Stremio last loaded
   const hosts = [`${HOST}:${port}`, `localhost:${port}`];
@@ -47,35 +55,13 @@ export function createApp({ port, dataDir, source = createSource(), jobs: makeJo
   });
   app.locals.jobs = jobs;
 
-  // The untouched SRT text: from disk, else downloaded once and kept.
-  async function loadOriginal(id: string): Promise<string> {
-    const saved = store.readOriginal(id);
-    if (saved !== null) return saved;
-    let download = downloads.get(id);
-    if (!download) {
-      const subtitle = store.subtitle(id);
-      if (!subtitle) throw new TypeError('Unknown subtitle');
-      const { url, lang } = subtitle;
-      download = source.download(url, lang).then((text) => {
-        try {
-          store.writeOriginal(id, text);
-        } catch (error) {
-          log(`Could not keep a copy of subtitle ${id} (${fieldsOf(error).code})`);
-        }
-        return text;
-      }).finally(() => downloads.delete(id));
-      downloads.set(id, download);
-    }
-    return download;
-  }
-
   app.disable('x-powered-by');
   app.disable('etag');
 
   // Stops other sites from reaching this server through a renamed address.
   app.use((req, res, next) => {
     if (hosts.includes(req.get('Host') ?? '')) return next();
-    res.status(403).type('text').send('Open SubSync at its own address.');
+    sendText(res, 403, 'Open SubSync at its own address.');
   });
 
   // The control API comes before the addon router, which opens CORS on
@@ -87,7 +73,7 @@ export function createApp({ port, dataDir, source = createSource(), jobs: makeJo
   app.get('/sub/:file', async (req, res) => {
     const id = req.params.file.replace(/\.srt$/, '');
     res.set({ 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
-    if (!store.subtitle(id)) return res.status(404).type('text').send('Unknown subtitle. Reopen the video in Stremio.');
+    if (!store.subtitle(id)) return sendText(res, 404, 'Unknown subtitle. Reopen the video in Stremio.');
     try {
       const original = await loadOriginal(id);
       const { a, b, revision } = store.correction(id);
@@ -99,9 +85,9 @@ export function createApp({ port, dataDir, source = createSource(), jobs: makeJo
       }
       res.set('Content-Type', 'application/x-subrip; charset=utf-8').send(body);
     } catch (error) {
-      const known = error instanceof SourceError;
       log(`Subtitle ${id} failed: ${fieldsOf(error).message}`);
-      res.status(known ? 502 : 500).type('text').send(known ? error.message : 'SubSync hit an unexpected problem.');
+      if (error instanceof SourceError) sendText(res, 502, error.message);
+      else sendText(res, 500, UNEXPECTED);
     }
   });
 
@@ -116,12 +102,12 @@ export function createApp({ port, dataDir, source = createSource(), jobs: makeJo
     }));
   }
 
-  app.use(createAddonRouter({ store, source, baseUrl: `http://${HOST}:${port}`, log }));
+  app.use(createAddonRouter({ store, source, baseUrl: addressOf(port), log }));
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const { status: given, code, name } = fieldsOf(error);
     const status = typeof given === 'number' ? given : (error instanceof URIError ? 400 : 500);
     if (status >= 500) log(`Request failed: ${code ?? name}`);
-    res.status(status).type('text').send(status >= 500 ? 'SubSync hit an unexpected problem.' : 'Bad request.');
+    sendText(res, status, status >= 500 ? UNEXPECTED : 'Bad request.');
   });
   return app;
 }
@@ -129,8 +115,8 @@ export function createApp({ port, dataDir, source = createSource(), jobs: makeJo
 // True when the program on this port is another SubSync.
 async function isSubSync(port: number): Promise<boolean> {
   try {
-    const response = await fetch(`http://${HOST}:${port}/manifest.json`, { signal: AbortSignal.timeout(2000) });
-    return fieldsOf(await response.json()).id === 'local.subsync';
+    const response = await fetch(`${addressOf(port)}/manifest.json`, { signal: AbortSignal.timeout(2000) });
+    return fieldsOf(await response.json()).id === ADDON_ID;
   } catch {
     return false;
   }
@@ -147,7 +133,7 @@ export function start(): Server {
   try {
     app = createApp({ port, dataDir });
   } catch (error) {
-    const { code } = fieldsOf(error);
+    const code = errorCode(error);
     if (!code) throw error;
     console.error(`SubSync cannot use its data folder (${code}): ${dataDir}`);
     process.exit(1);
@@ -159,14 +145,14 @@ export function start(): Server {
   });
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(0));
   const server = app.listen(port, HOST, () => {
-    console.log(`SubSync is running.\n\n  Control page:   http://${HOST}:${port}` +
-      `\n  Stremio addon:  http://${HOST}:${port}/manifest.json\n\nPress Control+C to stop.\n`);
+    console.log(`SubSync is running.\n\n  Control page:   ${addressOf(port)}` +
+      `\n  Stremio addon:  ${addressOf(port)}/manifest.json\n\nPress Control+C to stop.\n`);
   });
   server.on('error', async (error: NodeJS.ErrnoException) => {
     if (error.code !== 'EADDRINUSE') throw error;
     // Two copies would overwrite each other's corrections.
     if (await isSubSync(port)) {
-      console.error(`SubSync is already running. Open http://${HOST}:${port}`);
+      console.error(`SubSync is already running. Open ${addressOf(port)}`);
       process.exit(1);
     }
     console.error(`Port ${port} is already in use.\n\n` +

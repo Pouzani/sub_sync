@@ -1,7 +1,6 @@
 // SRT text handling. Times are seconds. Nothing here knows about the server.
 
-import type { Language } from './api-types';
-import type { Cue } from './types';
+import type { Cue, Language } from './api-types';
 
 const TIME = String.raw`(\d{1,3}):(\d{1,2}):(\d{1,2})(?:[,.](\d{1,3}))?`;
 const TIMING_LINE = new RegExp(String.raw`^\s*${TIME}\s*-->\s*${TIME}`);
@@ -35,7 +34,7 @@ export function decode(buffer: Buffer, lang?: Language): string {
 }
 
 // Reads whatever has a valid timing line and skips the rest, so one broken
-// block does not lose the file. Returns [{ start, end, text }].
+// block does not lose the file.
 export function parse(text: string): Cue[] {
   const lines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
   const timings: { at: number; match: RegExpExecArray }[] = [];

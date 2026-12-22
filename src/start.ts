@@ -7,11 +7,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ROOT } from './paths';
+import { ROOT, SYNC_SCRIPT, VENV_PYTHON } from './paths';
 import { start } from './server';
 
-const VENV_PYTHON = path.join(ROOT, '.venv', 'bin', 'python');
-const CHECK = [path.join(ROOT, 'scripts', 'run_ffsubsync.py'), '--check'];
+const CHECK = [SYNC_SCRIPT, '--check'];
 const FFSUBSYNC = 'ffsubsync==0.5.1';
 // Versions that ffsubsync has ready-made Mac packages for.
 const PYTHONS = ['python3.13', 'python3.12', 'python3.14', 'python3.11', 'python3.10', 'python3'];

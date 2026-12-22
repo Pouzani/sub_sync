@@ -7,6 +7,10 @@ export function $(id: string, type: new () => HTMLElement = HTMLElement): HTMLEl
   return found;
 }
 
-export function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+export function show(id: string, visible: boolean): void {
+  $(id).hidden = !visible;
+}
+
+export function setText(id: string, text: string): void {
+  if ($(id).textContent !== text) $(id).textContent = text;
 }

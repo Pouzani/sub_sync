@@ -1,4 +1,4 @@
-"""Runs ffsubsync on a local WAV and SRT for src/jobs.js.
+"""Runs ffsubsync on a local WAV and SRT for src/jobs.ts.
 
     run_ffsubsync.py --check
     run_ffsubsync.py AUDIO.wav IN.srt OUT.srt FFMPEG
@@ -18,6 +18,9 @@ RATE = 100  # ffsubsync's speech samples per second
 CLEAR = 4  # standard deviations
 MAX_DRIFT = 0.02
 TOLERANCE_SECONDS = 0.4
+# How many stretches of the video must fit, and which share of them.
+MIN_GOOD = 3
+MIN_GOOD_SHARE = 0.8
 # Film, PAL and exact 24 frames per second, converted into each other.
 SPEEDS = (1, 25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25)
 
@@ -76,7 +79,7 @@ def measure(speech, cues, a, b, reach):
 
 
 def fit(points, tolerance):
-    """The line through most of the points: (slope, offset at 0, points on it)."""
+    """The line through most of the points: (slope, offset at 0)."""
     import numpy as np
 
     times, offsets = np.array(points).T
@@ -92,9 +95,9 @@ def fit(points, tolerance):
                 best = (score, miss <= tolerance)
     near = best[1]
     if near.sum() < 2:
-        return 0.0, float(offsets[near][0]), near
+        return 0.0, float(offsets[near][0])
     slope, offset = np.polyfit(times[near], offsets[near], 1)
-    return float(slope), float(offset), near
+    return float(slope), float(offset)
 
 
 def refine(speech, cues, a, b, first_reach):
@@ -104,9 +107,9 @@ def refine(speech, cues, a, b, first_reach):
     """
     for reach, tolerance in ((first_reach, 1.0), (8, 0.4), (3, 0.25)):
         points = measure(speech, cues, a, b, reach)
-        if len(points) < 3:
+        if len(points) < MIN_GOOD:
             break
-        slope, offset, _ = fit(points, tolerance)
+        slope, offset = fit(points, tolerance)
         a, b = a * (1 + slope), b * (1 + slope) + offset
     return a, b, measure(speech, cues, a, b, 8)
 
@@ -151,15 +154,15 @@ def main(wav, srt, out, ffmpeg):
         good = sum(abs(offset) <= TOLERANCE_SECONDS for _, offset in left)
         if best is None or good > best[0]:
             best = (good, a, b, left)
-        if good >= 3 and good == len(left):
+        if good >= MIN_GOOD and good == len(left):
             break
     good, a, b, left = best
     print("offsets left:", [(round(time), round(offset, 2)) for time, offset in left], file=sys.stderr)
-    if good >= 3 and good >= 0.8 * len(left):
+    if good >= MIN_GOOD and good >= MIN_GOOD_SHARE * len(left):
         return emit(ok=True, a=float(a), b=float(b))
     # Neighbours that agree while the whole does not: the offset jumps somewhere.
     steps = [abs(one[1] - two[1]) <= TOLERANCE_SECONDS for one, two in zip(left, left[1:])]
-    jumps = len(steps) >= 5 and good >= 3 and sum(steps) >= 0.7 * len(steps)
+    jumps = len(steps) >= 5 and good >= MIN_GOOD and sum(steps) >= 0.7 * len(steps)
     return emit(ok=False, reason="different_cut" if jumps else "no_match")
 
 

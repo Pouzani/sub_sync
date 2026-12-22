@@ -1,6 +1,6 @@
 // Talks to OpenSubtitles v3 (subtitles) and Cinemeta (video names).
 
-import type { Language } from './api-types';
+import type { Language, SubtitleInfo } from './api-types';
 import { decode, parse, serialize } from './srt';
 import { fieldsOf, isList } from './untrusted';
 import type { VideoExtra } from './types';
@@ -9,19 +9,19 @@ const SUBTITLES = 'https://opensubtitles-v3.strem.io';
 const CINEMETA = 'https://v3-cinemeta.strem.io';
 const TIMEOUT_MS = 10000;
 const CACHE_MS = 10 * 60 * 1000;
+const MAX_CACHED = 100; // subtitle lists
 const MAX_REDIRECTS = 5;
 const MAX_BYTES = 5 * 1024 * 1024;
 // The source says "fra" for French. Stremio accepts either code.
 const LANGUAGES: Record<string, Language> = { eng: 'eng', fre: 'fre', fra: 'fre', ara: 'ara' };
 
+const UNREADABLE = 'The subtitle source sent an answer that could not be read.';
+
 export class SourceError extends Error {}
 
-export interface SourceSubtitle {
+export interface SourceSubtitle extends SubtitleInfo {
   upstreamId: string;
   url: string;
-  lang: Language;
-  release: string;
-  hashMatch: boolean;
 }
 
 export interface Source {
@@ -31,7 +31,7 @@ export interface Source {
   videoName(type: string, videoId: string): Promise<string | null>;
 }
 
-export interface SourceOptions {
+interface SourceOptions {
   fetch?: (url: string, init?: RequestInit) => Promise<Response>;
 }
 
@@ -76,7 +76,7 @@ export function createSource({ fetch = globalThis.fetch }: SourceOptions = {}): 
       return await (await get(url)).json();
     } catch (error) {
       if (error instanceof SourceError) throw error;
-      throw new SourceError('The subtitle source sent an answer that could not be read.');
+      throw new SourceError(UNREADABLE);
     }
   }
 
@@ -89,7 +89,7 @@ export function createSource({ fetch = globalThis.fetch }: SourceOptions = {}): 
 
     const [, season, episode] = videoId.split(':').map(Number);
     const { subtitles: items } = fieldsOf(await json(url));
-    if (!isList(items)) throw new SourceError('The subtitle source sent an answer that could not be read.');
+    if (!isList(items)) throw new SourceError(UNREADABLE);
     const subtitles = items
       .filter(isUsable)
       .filter((item) => season === undefined || !item.episode || (item.season === season && item.episode === episode))
@@ -100,7 +100,7 @@ export function createSource({ fetch = globalThis.fetch }: SourceOptions = {}): 
         release: String(item.movieReleaseName || item.subtitleFileName || `Subtitle ${item.id}`).trim(),
         hashMatch: item.m === 'h',
       }));
-    if (cache.size >= 100) {
+    if (cache.size >= MAX_CACHED) {
       const [oldest] = cache.keys();
       cache.delete(oldest);
     }
@@ -108,7 +108,6 @@ export function createSource({ fetch = globalThis.fetch }: SourceOptions = {}): 
     return subtitles;
   }
 
-  // Returns clean UTF-8 SRT text.
   async function download(url: string, lang: Language): Promise<string> {
     const response = await get(url);
     const chunks: Uint8Array[] = [];

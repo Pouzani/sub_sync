@@ -2,7 +2,7 @@
 
 import type { Timing } from '../src/api-types';
 
-export type ParsedTime = { seconds: number; error?: undefined } | { seconds?: undefined; error: string };
+type ParsedTime = { seconds: number; error?: undefined } | { seconds?: undefined; error: string };
 
 const HOUR = 3600;
 const SAME_SPEED = 1e-5; // less than 0.04 s per hour
@@ -13,7 +13,7 @@ export function latinDigits(text: string): string {
     .replace(/[۰-۹]/g, (digit) => String(digit.charCodeAt(0) - 0x6f0));
 }
 
-// Accepts 1:23:45.6, 23:45 and 83.5. Returns { seconds } or { error }.
+// Accepts 1:23:45.6, 23:45 and 83.5.
 export function parseTime(input: string): ParsedTime {
   const text = latinDigits(input)
     .replace(/[\s\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, '') // spaces and direction marks
@@ -44,6 +44,8 @@ function shift(seconds: number, digits: number): string | null {
   const words = [minutes && `${minutes}\u00a0min`, (rest || !minutes) && `${rest}\u00a0s`].filter(Boolean).join(' ');
   return `${words} ${seconds > 0 ? 'later' : 'earlier'}`;
 }
+
+export const isOriginal = ({ a, b }: Timing): boolean => a === 1 && b === 0;
 
 const sameSpeed = (a: number) => Math.abs(a - 1) < SAME_SPEED;
 

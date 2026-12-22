@@ -1,8 +1,10 @@
-import type { ApiError, CueView, Job, Language, State, SubtitleView } from '../src/api-types';
-import { $, messageOf } from './dom.js';
-import { describeOffset, describeSpeed, latinDigits } from './format.js';
+import type { Correction, Job, Language, State, SubtitleView, VideoView } from '../src/api-types';
+import { $, setText, show } from './dom.js';
+import { describeError, isOffline, withHint } from './errors.js';
+import { describeOffset, describeSpeed, isOriginal, latinDigits } from './format.js';
 import { createMatch } from './match.js';
-import type { Place, PointInput } from './match.js';
+import type { Place } from './match.js';
+import { RequestError, request, type ChangeAction, type ChangeBodies } from './request.js';
 
 const POLL_MS = 2000;
 const LANGUAGE_NAMES: Record<Language, string> = { eng: 'English', fre: 'French', ara: 'Arabic' };
@@ -11,33 +13,16 @@ const STAGES: Record<Job['stage'], string> = {
   extracting: 'Reading the audio from the video',
   syncing: 'Matching the speech to the subtitle',
 };
-const OFFLINE = 'SubSync is not running. Start it again in the terminal.';
+const JOB_TITLES: Record<Job['status'], string> = {
+  running: 'Auto-sync is running',
+  done: 'Auto-sync finished',
+  failed: 'Auto-sync failed',
+  cancelled: 'Auto-sync cancelled',
+};
 
-// What each change sends.
-interface ChangeBodies {
-  nudge: { seconds: number };
-  'one-point': PointInput;
-  'two-point': { points: PointInput[] };
-  undo: Record<string, never>;
-  reset: Record<string, never>;
-}
-type ChangeAction = keyof ChangeBodies;
-
-interface JobRequest {
-  subId: string | null;
-  url: string;
-  audioTrack?: number;
-}
-
-// An answer from the server that says what went wrong.
-class RequestError extends Error {
-  readonly code: string;
-
-  constructor({ code, message, hint }: ApiError) {
-    super([message, hint].filter(Boolean).join(' '));
-    this.code = code;
-  }
-}
+const CHANGED: Record<ChangeAction, string> = {
+  nudge: 'Saved.', 'one-point': 'Saved.', 'two-point': 'Saved.', undo: 'Undone.', reset: 'Reset.',
+};
 
 let state: State | null = null;
 let chosenId: string | null = null; // the subtitle shown on this page
@@ -48,41 +33,6 @@ let changes = 0;
 let oldJobId: string | undefined; // a job that ended before this page or video was opened: not news
 let starting = false;
 let cancelling: string | null = null; // the id of the job being cancelled
-
-function isFailure(data: unknown): data is { error: ApiError } {
-  if (typeof data !== 'object' || data === null || !('error' in data)) return false;
-  const { error } = data;
-  return typeof error === 'object' && error !== null &&
-    'code' in error && typeof error.code === 'string' && 'message' in error && typeof error.message === 'string';
-}
-
-// What the control API answers to each request. The page comes from the same
-// server, so the shape of a successful answer is not checked again here.
-async function request(path: '/state'): Promise<State>;
-async function request(path: `/subtitles/${string}/cues`): Promise<{ cues: CueView[] }>;
-async function request(path: '/jobs', body: JobRequest): Promise<Job>;
-async function request(path: `/jobs/${string}`, body: undefined, method: 'DELETE'): Promise<Job>;
-async function request(path: `/subtitles/${string}/${ChangeAction}`, body: ChangeBodies[ChangeAction]): Promise<SubtitleView>;
-async function request(path: string, body?: object, method = body === undefined ? 'GET' : 'POST'): Promise<unknown> {
-  const response = await fetch(`/api${path}`, {
-    method,
-    ...(body !== undefined && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
-  });
-  const data: unknown = await response.json();
-  if (!response.ok) {
-    if (!isFailure(data)) throw new TypeError('This answer did not come from SubSync.');
-    throw new RequestError(data.error);
-  }
-  return data;
-}
-
-function show(id: string, visible: boolean) {
-  $(id).hidden = !visible;
-}
-
-function setText(id: string, text: string) {
-  if ($(id).textContent !== text) $(id).textContent = text;
-}
 
 // Shows a message in one section and clears the others.
 function say(text: string, isError = false, place: Place = 'reset') {
@@ -110,14 +60,31 @@ function renderPicker(subtitles: SubtitleView[], chosen: string) {
       const group = document.createElement('optgroup');
       group.label = name;
       group.append(...matching.map((subtitle) => {
-        const { a, b } = subtitle.correction;
-        const notes = [subtitle.hashMatch && 'matches your file', (a !== 1 || b !== 0) && 'corrected'].filter(Boolean);
+        const notes = [subtitle.hashMatch && 'matches your file', !isOriginal(subtitle.correction) && 'corrected'].filter(Boolean);
         return new Option(subtitle.release + (notes.length ? ` (${notes.join(', ')})` : ''), subtitle.id);
       }));
       return [group];
     }));
   }
   select.value = chosen;
+}
+
+// Chooses what Stremio plays now. Returns true when that is another video.
+function followStremio({ job, selectedId }: State, video: VideoView): boolean {
+  const key = `${video.type}/${video.id}`;
+  const isNewVideo = key !== videoKey;
+  if (isNewVideo) {
+    if (job && job.status !== 'running') oldJobId = job.id;
+    videoKey = key;
+    followedId = null;
+    chosenId = null;
+    say('');
+  }
+  if (selectedId && selectedId !== followedId) {
+    followedId = selectedId;
+    chosenId = selectedId;
+  }
+  return isNewVideo;
 }
 
 function render() {
@@ -128,20 +95,8 @@ function render() {
   show('ready', Boolean(video));
   if (!video) return;
 
-  const key = `${video.type}/${video.id}`;
-  const isNewVideo = key !== videoKey;
-  if (isNewVideo) {
-    if (state.job && state.job.status !== 'running') oldJobId = state.job.id;
-    videoKey = key;
-    followedId = null;
-    chosenId = null;
-    say('');
-  }
-  if (selectedId && selectedId !== followedId) {
-    followedId = selectedId;
-    chosenId = selectedId;
-  }
-  const subtitle = subtitles.find(({ id }) => id === chosenId) ?? subtitles.at(0);
+  const isNewVideo = followStremio(state, video);
+  const subtitle = findSubtitle(chosenId) ?? subtitles.at(0);
   chosenId = subtitle?.id ?? null;
 
   setText('video-name', video.name ?? video.filename ?? video.id);
@@ -165,14 +120,18 @@ function render() {
   show('refresh', refresh !== '');
   setText('refresh', refresh);
   $('undo', HTMLButtonElement).disabled = !correction.canUndo;
-  $('reset', HTMLButtonElement).disabled = correction.a === 1 && correction.b === 0;
+  $('reset', HTMLButtonElement).disabled = isOriginal(correction);
   renderAuto();
   match.show(subtitle.id, isNewVideo);
 }
 
+function findSubtitle(id: string | null): SubtitleView | undefined {
+  return state?.subtitles.find((subtitle) => subtitle.id === id);
+}
+
 function describeJobSubtitle({ subId }: Job): string {
   if (subId === chosenId) return '';
-  const subtitle = state?.subtitles.find(({ id }) => id === subId);
+  const subtitle = findSubtitle(subId);
   if (!subtitle) return 'This is for a subtitle of another video.';
   return `This is for another subtitle, not the one selected above: ${LANGUAGE_NAMES[subtitle.lang]}, ${subtitle.release}`;
 }
@@ -207,7 +166,7 @@ function renderAuto() {
 
 function renderRunning(job: Job) {
   const { stage, progress } = job;
-  setText('auto-stage', STAGES[stage] ?? 'Working');
+  setText('auto-stage', STAGES[stage]);
   setText('auto-percent', progress === null ? '' : `${Math.round(progress * 100)}%`);
   if (progress === null) $('auto-progress').removeAttribute('value');
   else $('auto-progress', HTMLProgressElement).value = progress;
@@ -215,35 +174,35 @@ function renderRunning(job: Job) {
   // Not disabled, because that would drop the focus.
   $('auto-cancel').setAttribute('aria-disabled', String(cancelling === job.id));
   setText('auto-cancel', cancelling === job.id ? 'Cancelling…' : 'Cancel');
-  setText('auto-live', `Auto-sync: ${STAGES[stage] ?? 'Working'}.`);
+  setText('auto-live', `Auto-sync: ${STAGES[stage]}.`);
+}
+
+// What to do after an auto-sync that worked.
+function describeNext(correction: Correction | undefined, inUse: boolean): string {
+  if (!correction) return 'Open that video again to check it.';
+  if (!inUse) return correction.canUndo ? 'You have changed the timing since.' : 'This result is no longer in use.';
+  return 'Check it in Stremio: turn subtitles Off, pick this SubSync track again, and watch a line near the start and one near the end. ' +
+    (correction.canUndo ? 'If it is wrong, undo it here.' : 'If it is wrong, reset to the original below.');
 }
 
 function renderResult(job: Job) {
   const { status, error, result } = job;
   const done = status === 'done';
   const failed = status === 'failed';
-  const title = done ? 'Auto-sync finished' : failed ? 'Auto-sync failed' : 'Auto-sync cancelled';
-  const correction = state?.subtitles.find(({ id }) => id === job.subId)?.correction;
+  const title = JOB_TITLES[status];
+  const correction = findSubtitle(job.subId)?.correction;
   const inUse = done && result && correction && correction.a === result.a && correction.b === result.b;
 
   let text = 'The timing did not change.';
   if (done && result) text = `It found: ${describeOffset(result)}.`;
-  else if (failed) text = [error?.message, error?.hint].filter(Boolean).join(' ') || text;
-
-  let next = '';
-  if (done && !correction) next = 'Open that video again to check it.';
-  else if (correction && done && !inUse) next = correction.canUndo ? 'You have changed the timing since.' : 'This result is no longer in use.';
-  else if (correction && done) {
-    next = 'Check it in Stremio: turn subtitles Off, pick this SubSync track again, and watch a line near the start and one near the end. ' +
-      (correction.canUndo ? 'If it is wrong, undo it here.' : 'If it is wrong, reset to the original below.');
-  }
+  else if (failed) text = error ? withHint(error) : text;
 
   setText('auto-result-title', title);
   $('auto-result-title').classList.toggle('error', failed);
   setText('auto-result-for', describeJobSubtitle(job));
   setText('auto-result-text', text);
   setText('auto-result-speed', done && result ? describeSpeed(result) : '');
-  setText('auto-result-next', next);
+  setText('auto-result-next', done ? describeNext(correction, Boolean(inUse)) : '');
   show('auto-undo', Boolean(done && correction));
   $('auto-undo', HTMLButtonElement).disabled = !inUse || !correction.canUndo;
   setText('auto-live', `${title}. ${text}`);
@@ -256,7 +215,6 @@ async function refresh() {
     show('offline', false);
     // Skip an answer that was overtaken by a change made meanwhile.
     if (before !== changes) return;
-    if (!state && next.job && next.job.status !== 'running') oldJobId = next.job.id;
     state = next;
   } catch {
     show('loading', false);
@@ -283,10 +241,9 @@ function change<Action extends ChangeAction>(action: Action, body: ChangeBodies[
       if (state) state.subtitles = state.subtitles.map((subtitle) => (subtitle.id === id ? updated : subtitle));
       changes += 1;
       render();
-      const verb = action === 'undo' ? 'Undone.' : action === 'reset' ? 'Reset.' : 'Saved.';
-      say(`${verb} Now: ${describeOffset(updated.correction)}.`, false, place);
+      say(`${CHANGED[action]} Now: ${describeOffset(updated.correction)}.`, false, place);
     } catch (error) {
-      say(error instanceof TypeError ? `The change was not saved. ${OFFLINE}` : messageOf(error), true, place);
+      say(isOffline(error) ? `The change was not saved. ${describeError(error)}` : describeError(error), true, place);
     }
     // A button that has just been disabled cannot keep the focus.
     if (button instanceof HTMLButtonElement && button.disabled &&
@@ -328,7 +285,7 @@ async function startAuto() {
   } catch (error) {
     const place = error instanceof RequestError && error.code === 'bad_audio_track' ? 'track' : 'link';
     if (place === 'track') $('track-details', HTMLDetailsElement).open = true;
-    fieldError(place, error instanceof TypeError ? OFFLINE : messageOf(error));
+    fieldError(place, describeError(error));
     await refresh();
   } finally {
     starting = false;
@@ -345,7 +302,7 @@ async function cancelAuto() {
     await request(`/jobs/${id}`, undefined, 'DELETE');
     fieldError('link', '');
   } catch (error) {
-    fieldError('link', error instanceof TypeError ? OFFLINE : messageOf(error));
+    fieldError('link', describeError(error));
   }
   changes += 1;
   await refresh();
@@ -353,7 +310,7 @@ async function cancelAuto() {
   renderAuto();
 }
 
-const match = createMatch({ request, change, say, offlineMessage: OFFLINE });
+const match = createMatch({ change, say });
 
 $('subtitle').addEventListener('change', () => {
   chosenId = $('subtitle', HTMLSelectElement).value;
@@ -383,10 +340,10 @@ $('address', HTMLInputElement).value = `http://127.0.0.1:${location.port}/manife
 $('copy').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText($('address', HTMLInputElement).value);
-    $('copy').textContent = 'Copied';
+    setText('copy', 'Copied');
   } catch {
     $('address', HTMLInputElement).select();
-    $('copy').textContent = 'Press ⌘C';
+    setText('copy', 'Press ⌘C');
   }
 });
 

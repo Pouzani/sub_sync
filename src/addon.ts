@@ -7,20 +7,21 @@ import { Store } from './store';
 import type { Log, VideoExtra } from './types';
 import { fieldsOf } from './untrusted';
 
+export const ADDON_ID = 'local.subsync';
 const VIDEO_ID = /^tt\d+(:\d+:\d+)?$/;
 
-const manifest: Manifest = {
-  id: 'local.subsync',
+const manifestFor = (baseUrl: string): Manifest => ({
+  id: ADDON_ID,
   version: '0.3.0',
   name: 'SubSync',
-  description: 'Subtitles with timing you can correct at http://127.0.0.1:7000',
+  description: `Subtitles with timing you can correct at ${baseUrl}`,
   resources: ['subtitles'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
   catalogs: [],
-};
+});
 
-export interface AddonOptions {
+interface AddonOptions {
   store: Store;
   source: Source;
   baseUrl: string;
@@ -37,10 +38,7 @@ interface SubtitlesRequest {
 const isText = (field: [string, unknown]): field is [string, string] => typeof field[1] === 'string';
 
 export function createAddonRouter({ store, source, baseUrl, log }: AddonOptions): RequestHandler {
-  const builder = new addonBuilder({
-    ...manifest,
-    description: `Subtitles with timing you can correct at ${baseUrl}`,
-  });
+  const builder = new addonBuilder(manifestFor(baseUrl));
 
   builder.defineSubtitlesHandler(async ({ type, id, extra: received = {} }: SubtitlesRequest) => {
     // A repeated field arrives as a list.
@@ -51,19 +49,15 @@ export function createAddonRouter({ store, source, baseUrl, log }: AddonOptions)
       `(hash ${has('videoHash')}, size ${has('videoSize')}, filename ${has('filename')})`);
 
     const key = store.seeVideo(type, id, extra);
-    if (!store.data.videos[key].name) {
+    if (!store.hasName(key)) {
       // Not awaited: a slow name lookup must not delay the subtitles.
       source.videoName(type, id).then((name) => name && store.setName(key, name)).catch(() => {});
     }
 
     try {
       const found = await source.list(type, id, extra);
-      store.setSubtitles(key, found.map((item) => ({
-        id: Store.subtitleId(type, id, item.upstreamId),
-        url: item.url,
-        lang: item.lang,
-        release: item.release,
-        hashMatch: item.hashMatch,
+      store.setSubtitles(key, found.map(({ upstreamId, ...subtitle }) => ({
+        id: Store.subtitleId(type, id, upstreamId), ...subtitle,
       })));
       store.sourceError = null;
     } catch (error) {

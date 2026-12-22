@@ -1,12 +1,6 @@
 // Types shared by the server modules.
 import type { Job, Timing, Tools } from './api-types';
 
-export interface Cue {
-  start: number;
-  end: number;
-  text: string;
-}
-
 export type Log = (line: string) => void;
 
 /** What Stremio may tell about the video. Any field can be missing. */
@@ -27,7 +21,8 @@ export interface JobRunner {
   tools(): Promise<Tools>;
   start(input: JobInput): Promise<Job>;
   current(): Job | null;
-  cancel(id: string): Job | null | Promise<Job | null>;
+  /** null when there is no such job. */
+  cancel(id: string): Job | null;
   /** For shutdown: synchronous. */
   stopAll(): void;
 }

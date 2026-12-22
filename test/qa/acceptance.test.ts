@@ -5,11 +5,13 @@ import fs from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
-import type { Job, SubtitleView, Timing } from '../../src/api-types';
-import type { Cue } from '../../src/types';
-import {
-  ROOT, tempDir, listen, startApp, worst, missingForAutoSync, makeFilm, apply, serialize, sleep,
-} from './helpers';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { Cue, Job, SubtitleView, Timing } from '../../src/api-types';
+import { ROOT } from '../../src/paths';
+import { serialize } from '../../src/srt';
+import { apply } from '../../src/timing';
+import { listen, makeFilm, missingForAutoSync, tempDir, worst } from '../helpers';
+import { startApp } from './helpers';
 
 // The compiled program, next to these compiled tests.
 const SERVER = path.join(__dirname, '..', '..', 'src', 'server.js');
@@ -63,7 +65,7 @@ test('corrections survive a restart of the real program, with the subtitle sourc
 test('auto-sync with real tools', { skip: missingForAutoSync() }, async (t) => {
   const tmpRoot = tempDir(t);
   const dataDir = tempDir(t);
-  const { video, truth } = makeFilm(tempDir(t));
+  const { video, truth } = makeFilm(tempDir(t), { length: 150 });
   const size = fs.statSync(video).size;
   const sockets = new Set<ServerResponse>();
   const media = await listen(t, (req, res) => {
@@ -79,7 +81,7 @@ test('auto-sync with real tools', { skip: missingForAutoSync() }, async (t) => {
     res.statusCode = 403;
     return res.end();
   });
-  const link = (name: string) => `http://127.0.0.1:${media.port}/${name}?token=SECRETTOKEN`;
+  const link = (name: string) => `${media.base}/${name}?token=SECRETTOKEN`;
   const app = await startApp(t, {
     dataDir,
     files: {

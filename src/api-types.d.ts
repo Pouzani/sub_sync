@@ -20,11 +20,15 @@ export interface Correction extends Timing {
   otherRelease: boolean;
 }
 
-export interface SubtitleView {
-  id: string;
+/** What the source says about a subtitle. */
+export interface SubtitleInfo {
   lang: Language;
   release: string;
   hashMatch: boolean;
+}
+
+export interface SubtitleView extends SubtitleInfo {
+  id: string;
   correction: Correction;
   /** null: Stremio has not loaded this subtitle since SubSync started. */
   upToDate: boolean | null;
@@ -70,10 +74,21 @@ export interface State {
   sourceError: string | null;
 }
 
-export interface CueView {
-  index: number;
-  /** Seconds, in the original subtitle. */
+/** One subtitle line. Times are seconds. */
+export interface Cue {
   start: number;
   end: number;
   text: string;
+}
+
+/** A line with its original times. */
+export interface CueView extends Cue {
+  /** Its position in the original file, counted from 0. */
+  index: number;
+}
+
+/** A line of the subtitle and the second at which the user heard it. */
+export interface CuePoint {
+  cue: number;
+  heard: number;
 }

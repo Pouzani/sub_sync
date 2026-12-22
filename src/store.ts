@@ -4,10 +4,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Correction, CorrectionMethod, Language, Timing } from './api-types';
+import type { Correction, CorrectionMethod, SubtitleInfo, Timing } from './api-types';
 import { IDENTITY } from './timing';
 import type { VideoExtra } from './types';
-import { fieldsOf } from './untrusted';
+import { errorCode, fieldsOf } from './untrusted';
 
 const MAX_VIDEOS = 50;
 
@@ -26,11 +26,8 @@ interface SavedVideo {
   seenAt: number;
 }
 
-interface SavedSubtitle {
+interface SavedSubtitle extends SubtitleInfo {
   url: string;
-  lang: Language;
-  release: string;
-  hashMatch: boolean;
   /** The key of its video. */
   video: string;
 }
@@ -113,7 +110,7 @@ export class Store {
     try {
       text = fs.readFileSync(this.file, 'utf8');
     } catch (error) {
-      if (fieldsOf(error).code === 'ENOENT') return;
+      if (errorCode(error) === 'ENOENT') return;
       throw error;
     }
     try {
@@ -136,7 +133,7 @@ export class Store {
     try {
       this.save();
     } catch (error) {
-      console.error(`Could not write to the data folder (${fieldsOf(error).code}). Subtitles still work, but new corrections cannot be saved.`);
+      console.error(`Could not write to the data folder (${errorCode(error)}). Subtitles still work, but new corrections cannot be saved.`);
     }
   }
 
@@ -177,6 +174,10 @@ export class Store {
     if (changed) this.saveIfPossible();
   }
 
+  hasName(key: string): boolean {
+    return Boolean(this.data.videos[key].name);
+  }
+
   setName(key: string, name: string): void {
     if (!this.data.videos[key]) return;
     this.data.videos[key].name = name;
@@ -184,7 +185,7 @@ export class Store {
   }
 
   select(id: string): void {
-    const video = this.data.videos[this.data.subtitles[id].video];
+    const video = this.videoOf(id);
     video.selectedId = id;
     video.seenAt = Date.now();
     this.saveIfPossible();
@@ -202,6 +203,17 @@ export class Store {
     return Object.hasOwn(this.data.subtitles, id) ? this.data.subtitles[id] : null;
   }
 
+  /** For callers that already checked the id. */
+  knownSubtitle(id: string): SavedSubtitle {
+    const subtitle = this.subtitle(id);
+    if (!subtitle) throw new TypeError('Unknown subtitle');
+    return subtitle;
+  }
+
+  private videoOf(id: string): SavedVideo {
+    return this.data.videos[this.data.subtitles[id].video];
+  }
+
   subtitlesFor(key: string): (SavedSubtitle & { id: string })[] {
     return Object.entries(this.data.subtitles)
       .filter(([, subtitle]) => subtitle.video === key)
@@ -212,12 +224,11 @@ export class Store {
     const saved = lookUp(this.data.corrections, id);
     if (!saved) return { ...IDENTITY, revision: 0, method: null, updatedAt: null, canUndo: false, otherRelease: false };
     const { previous, release, ...rest } = saved;
-    const video = this.data.videos[this.data.subtitles[id].video];
-    return { ...rest, canUndo: Boolean(previous), otherRelease: isOtherRelease(release, video.release) };
+    return { ...rest, canUndo: Boolean(previous), otherRelease: isOtherRelease(release, this.releaseFor(id)) };
   }
 
   releaseFor(id: string): Release | undefined {
-    return this.data.videos[this.data.subtitles[id].video].release;
+    return this.videoOf(id).release;
   }
 
   setCorrection(id: string, { a, b }: Timing, method: CorrectionMethod, release = this.releaseFor(id)): void {
@@ -260,16 +271,20 @@ export class Store {
     }
   }
 
+  private originalFile(id: string): string {
+    return path.join(this.originals, `${id}.srt`);
+  }
+
   readOriginal(id: string): string | null {
     try {
-      return fs.readFileSync(path.join(this.originals, `${id}.srt`), 'utf8');
+      return fs.readFileSync(this.originalFile(id), 'utf8');
     } catch {
       return null; // it is downloaded again
     }
   }
 
   writeOriginal(id: string, text: string): void {
-    writeAtomic(path.join(this.originals, `${id}.srt`), text);
+    writeAtomic(this.originalFile(id), text);
   }
 
   // Forget old videos, but never one that has a correction.
@@ -282,7 +297,7 @@ export class Store {
     for (const [key] of old) {
       for (const { id } of this.subtitlesFor(key)) {
         delete this.data.subtitles[id];
-        fs.rmSync(path.join(this.originals, `${id}.srt`), { force: true });
+        fs.rmSync(this.originalFile(id), { force: true });
       }
       delete this.data.videos[key];
       this.filenames.delete(key);
