@@ -1,27 +1,37 @@
-'use strict';
 // A correction is new = a * old + b, always applied to the original times.
 
-const IDENTITY = Object.freeze({ a: 1, b: 0 });
+import type { Timing } from './api-types';
+import type { Cue } from './types';
 
-const MIN_SPEED = 0.8;
-const MAX_SPEED = 1.25;
+/** One line: its original time and when it was heard, in seconds. */
+export interface Point {
+  old: number;
+  heard: number;
+}
+
+export const IDENTITY: Readonly<Timing> = Object.freeze({ a: 1, b: 0 });
+
+export const MIN_SPEED = 0.8;
+export const MAX_SPEED = 1.25;
 
 // The message is written for the user.
-class TimingError extends Error {
-  constructor(code, message) {
+export class TimingError extends Error {
+  code: string;
+
+  constructor(code: string, message: string) {
     super(message);
     this.name = 'TimingError';
     this.code = code;
   }
 }
 
-const roundMs = (seconds) => Math.round(seconds * 1000) / 1000;
+const roundMs = (seconds: number): number => Math.round(seconds * 1000) / 1000;
 
-function nudge({ a, b }, seconds) {
+export function nudge({ a, b }: Timing, seconds: number): Timing {
   return { a, b: roundMs(b + seconds) };
 }
 
-function checkPoint(point) {
+function checkPoint(point: Point): void {
   for (const time of [point?.old, point?.heard]) {
     if (!Number.isFinite(time) || time < 0) {
       throw new TimingError('bad_time', 'Times must be numbers of seconds, zero or more.');
@@ -29,7 +39,7 @@ function checkPoint(point) {
   }
 }
 
-function checkSpeed(a) {
+function checkSpeed(a: number): void {
   if (!Number.isFinite(a) || a < MIN_SPEED || a > MAX_SPEED) {
     throw new TimingError('bad_speed',
       'These times would stretch the subtitle too much. Check that each time belongs to the right line.');
@@ -37,14 +47,14 @@ function checkSpeed(a) {
 }
 
 // Keeps the speed and moves everything so that one line lands where it was heard.
-function onePoint({ a }, point) {
+export function onePoint({ a }: Timing, point: Point): Timing {
   checkPoint(point);
   checkSpeed(a);
   return { a, b: roundMs(point.heard - a * point.old) };
 }
 
 // Finds the speed and the shift that put both lines where they were heard.
-function twoPoint(points) {
+export function twoPoint(points: Point[]): Timing {
   if (!Array.isArray(points) || points.length !== 2) {
     throw new TimingError('bad_points', 'Choose two lines.');
   }
@@ -58,12 +68,10 @@ function twoPoint(points) {
   return { a, b: roundMs(first.heard - a * first.old) };
 }
 
-function apply(cues, { a, b }) {
+export function apply(cues: Cue[], { a, b }: Timing): Cue[] {
   return cues.map((cue) => ({
     ...cue,
     start: Math.max(0, a * cue.start + b),
     end: Math.max(0, a * cue.end + b),
   }));
 }
-
-module.exports = { IDENTITY, MIN_SPEED, MAX_SPEED, TimingError, nudge, onePoint, twoPoint, apply };

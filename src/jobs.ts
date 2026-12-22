@@ -1,17 +1,20 @@
-'use strict';
 // Auto-sync: ffprobe checks the link, ffmpeg extracts one audio track, ffsubsync
 // compares it with the subtitle. The link never goes into a job, a log or an error.
 
-const { randomBytes } = require('node:crypto');
-const { execFile, execFileSync, spawn } = require('node:child_process');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const readline = require('node:readline');
-const { parse, serialize } = require('./srt');
-const { MAX_SPEED, MIN_SPEED } = require('./timing');
+import { randomBytes } from 'node:crypto';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import type { ChildProcessByStdio } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import type { Readable } from 'node:stream';
+import type { Job, Timing, Tools } from './api-types';
+import { ROOT } from './paths';
+import { parse, serialize } from './srt';
+import { MAX_SPEED, MIN_SPEED } from './timing';
+import type { JobHooks, JobInput, JobRunner, Log } from './types';
 
-const ROOT = path.join(__dirname, '..');
 const SCRIPT = path.join(ROOT, 'scripts', 'run_ffsubsync.py');
 const TMP_PREFIX = 'subsync-job-'; // then the owner's process id
 const LEFTOVER = new RegExp(`^${TMP_PREFIX}(\\d+)-\\w{6}$`);
@@ -27,21 +30,68 @@ const FRESH_HINT = 'Links can expire. Play the video in Stremio, choose "Copy st
 const OPEN_HINT = 'Keep Stremio open with the video playing, then copy the stream link again.';
 const MANUAL_HINT = 'Try another subtitle or audio track, or fix the timing by hand.';
 
+export interface JobOptions extends Pick<JobHooks, 'onResult'> {
+  log?: Log;
+  python?: string;
+  ffmpeg?: string;
+  ffprobe?: string;
+  timeoutMs?: number;
+  stallMs?: number;
+  killGraceMs?: number;
+  tmpRoot?: string;
+}
+
+interface ToolProcess extends ChildProcessByStdio<null, Readable, Readable> {
+  killTimer?: NodeJS.Timeout;
+}
+
+interface ToolResult {
+  /** null when a signal ended the tool, or when it never started. */
+  code: number | null;
+  stderr: string;
+}
+
+/** A job input whose link and audio track were checked. */
+type StageInput = Required<Omit<JobInput, 'subId'>>;
+
+interface Run {
+  children: Set<ToolProcess>;
+  job: Job;
+  dir?: string;
+  timer?: NodeJS.Timeout;
+  saving?: boolean;
+}
+
 // The message and hint are written for the user. `status` is set when start() refuses.
-class JobError extends Error {
-  constructor(code, message, hint = null, status = undefined) {
+export class JobError extends Error {
+  code: string;
+  hint: string | null;
+  status?: number;
+
+  constructor(code: string, message: string, hint: string | null = null, status?: number) {
     super(message);
-    Object.assign(this, { name: 'JobError', code, hint, status });
+    this.name = 'JobError';
+    this.code = code;
+    this.hint = hint;
+    this.status = status;
   }
 }
 
-function checkLink(url) {
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
+const isFiniteNumber = (value: unknown): value is number => Number.isFinite(value);
+
+// The code of a Node.js error, such as ENOENT.
+function errorCode(error: unknown): string | undefined {
+  return isObject(error) && typeof error.code === 'string' ? error.code : undefined;
+}
+
+function checkLink(url: unknown): string {
   const link = typeof url === 'string' ? url.trim() : '';
   if (/^magnet:/i.test(link)) {
     throw new JobError('magnet_link', 'This is a magnet link, which SubSync cannot read.',
       'In Stremio, choose "Copy stream link", not "Copy magnet link".', 400);
   }
-  const bad = (message) => new JobError('bad_link', message, COPY_HINT, 400);
+  const bad = (message: string) => new JobError('bad_link', message, COPY_HINT, 400);
   if (link.length > MAX_LINK) throw bad('This link is too long.');
   if (!/^https?:\/\/[^/\\]/i.test(link) || /[\u0000-\u001f\u007f]/.test(link) || !URL.canParse(link)) {
     throw bad('This is not a video link. It must start with http:// or https://.');
@@ -53,7 +103,7 @@ function checkLink(url) {
 
 // Turns what ffmpeg printed into a known error. Its text is never passed on,
 // because it contains the link. Links have no spaces, so they cannot match.
-function linkError(stderr) {
+function linkError(stderr: string): JobError {
   if (/not on whitelist|Unsafe file name/i.test(stderr)) {
     return new JobError('blocked_link', 'This link points to a file SubSync does not open.', COPY_HINT);
   }
@@ -75,7 +125,7 @@ function linkError(stderr) {
   return new JobError('not_a_video', 'This link does not lead to a video SubSync can read.', FRESH_HINT);
 }
 
-function missingTools({ ffmpeg }) {
+function missingTools({ ffmpeg }: Pick<Tools, 'ffmpeg'>): JobError {
   return ffmpeg
     ? new JobError('missing_tools', 'Auto-sync needs ffsubsync, which is not installed.',
       'Run npm start again to install it. The manual tools work without it.', 503)
@@ -83,26 +133,27 @@ function missingTools({ ffmpeg }) {
       'Run npm start again to install it. The manual tools work without it.', 503);
 }
 
-const alive = (pid) => {
+const alive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return error.code === 'EPERM';
+    return errorCode(error) === 'EPERM';
   }
 };
 
 // Every child leads its own process group, so its children get the signal too.
-function killGroup(child, signal) {
+function killGroup(child: ToolProcess, signal: NodeJS.Signals): void {
+  if (child.pid === undefined) return;
   try {
     process.kill(-child.pid, signal);
   } catch { /* already gone */ }
 }
 
-const removeDir = (dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+const removeDir = (dir: string): void => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 
 // After a crash: ends what an old SubSync left running and deletes its folders.
-function cleanLeftovers(tmpRoot) {
+function cleanLeftovers(tmpRoot: string): void {
   const leftovers = fs.readdirSync(tmpRoot, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map(({ name }) => ({ dir: path.join(tmpRoot, name), owner: LEFTOVER.exec(name)?.[1] }))
@@ -121,12 +172,12 @@ function cleanLeftovers(tmpRoot) {
   leftovers.forEach(removeDir);
 }
 
-function defaultTimeout() {
+function defaultTimeout(): number {
   const minutes = Number(process.env.SUBSYNC_TIMEOUT_MINUTES);
   return (minutes > 0 && minutes <= 24 * 60 ? minutes : 30) * 60000;
 }
 
-function createJobs({
+export function createJobs({
   onResult,
   log = () => {},
   python = process.env.SUBSYNC_PYTHON || path.join(ROOT, '.venv', 'bin', 'python'),
@@ -136,24 +187,24 @@ function createJobs({
   stallMs = 30000,
   killGraceMs = 2000,
   tmpRoot = os.tmpdir(),
-}) {
-  const active = new Set(); // runs that still have processes or a folder
-  let last = null;
+}: JobOptions): JobRunner {
+  const active = new Set<Run>(); // runs that still have processes or a folder
+  let last: Run | null = null;
   let starting = false;
   let stopped = false;
-  let toolCheck = null;
+  let toolCheck: Promise<Tools> | null = null;
   let toolCheckEnds = 0;
 
   try {
     cleanLeftovers(tmpRoot);
   } catch (error) {
-    log(`Could not clean up old sync files: ${error.code}`);
+    log(`Could not clean up old sync files: ${errorCode(error)}`);
   }
 
   // Installed tools are checked once a minute, missing ones every few seconds.
-  function tools() {
-    if (Date.now() < toolCheckEnds) return toolCheck;
-    const works = (command, args) => new Promise((resolve) => {
+  function tools(): Promise<Tools> {
+    if (toolCheck && Date.now() < toolCheckEnds) return toolCheck;
+    const works = (command: string, args: string[]) => new Promise<boolean>((resolve) => {
       execFile(command, args, { timeout: 20000 }, (error) => resolve(!error));
     });
     toolCheckEnds = Infinity;
@@ -167,10 +218,10 @@ function createJobs({
     return toolCheck;
   }
 
-  const view = (run) => run && { ...run.job };
-  const running = (run) => run.job.status === 'running';
+  const view = (run: Run): Job => ({ ...run.job });
+  const running = (run: Run): boolean => run.job.status === 'running';
 
-  function end(run, status, error = null) {
+  function end(run: Run, status: Exclude<Job['status'], 'running'>, error: JobError | null = null): void {
     clearTimeout(run.timer);
     run.job.status = status;
     if (error) run.job.error = { code: error.code, message: error.message, hint: error.hint };
@@ -178,7 +229,7 @@ function createJobs({
   }
 
   // Ends a run early. work() deletes the folder once the processes are gone.
-  function abort(run, status, error) {
+  function abort(run: Run, status: 'failed' | 'cancelled', error?: JobError): void {
     end(run, status, error);
     for (const child of run.children) {
       killGroup(child, 'SIGTERM');
@@ -186,28 +237,28 @@ function createJobs({
     }
   }
 
-  function setStage(run, stage) {
+  function setStage(run: Run, stage: Job['stage']): void {
     run.job.stage = stage;
     run.job.progress = null;
     log(`Sync job ${run.job.id} ${stage}`);
   }
 
-  function setProgress(run, fraction) {
-    if (running(run) && Number.isFinite(fraction)) run.job.progress = Math.min(1, Math.max(0, fraction));
+  function setProgress(run: Run, fraction: unknown): void {
+    if (running(run) && isFiniteNumber(fraction)) run.job.progress = Math.min(1, Math.max(0, fraction));
   }
 
-  function runTool(run, command, args, onLine) {
+  function runTool(run: Run, command: string, args: string[], onLine: (line: string) => void): Promise<ToolResult> {
     return new Promise((resolve, reject) => {
       if (!running(run)) return resolve({ code: null, stderr: '' });
-      const child = spawn(command, args, {
+      const child: ToolProcess = spawn(command, args, {
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, TMPDIR: run.dir },
       });
       let stderr = '';
-      child.stderr.setEncoding('utf8').on('data', (text) => { stderr = (stderr + text).slice(-65536); });
+      child.stderr.setEncoding('utf8').on('data', (text: string) => { stderr = (stderr + text).slice(-65536); });
       readline.createInterface({ input: child.stdout }).on('line', onLine);
-      child.on('error', (error) => reject(['ENOENT', 'EACCES'].includes(error.code)
+      child.on('error', (error) => reject(['ENOENT', 'EACCES'].includes(errorCode(error) ?? '')
         ? missingTools({ ffmpeg: command === python }) : error));
       if (child.pid === undefined) return undefined;
       run.children.add(child);
@@ -226,7 +277,7 @@ function createJobs({
   const networkArgs = ['-protocol_whitelist', PROTOCOLS, '-rw_timeout', String(stallMs * 1000)];
 
   // Returns the duration in seconds, or null when the video does not say.
-  async function check(run, url, audioTrack) {
+  async function check(run: Run, url: string, audioTrack: number): Promise<number | null> {
     let output = '';
     const { code, stderr } = await runTool(run, ffprobe, [
       '-v', 'error', ...networkArgs, '-select_streams', 'a',
@@ -234,7 +285,10 @@ function createJobs({
     ], (line) => { output += line; });
     if (!running(run)) return null;
     if (code !== 0) throw linkError(stderr);
-    const { streams = [], format = {} } = JSON.parse(output);
+    const probe: unknown = JSON.parse(output);
+    if (!isObject(probe)) throw new TypeError('ffprobe did not print an object');
+    const { streams = [], format = {} } = probe;
+    if (!Array.isArray(streams) || !isObject(format)) throw new TypeError('ffprobe printed something unexpected');
     if (streams.length === 0) throw new JobError('no_audio', 'This video has no audio, so there is nothing to compare with.', COPY_HINT);
     if (audioTrack >= streams.length) {
       throw new JobError('no_such_audio_track', streams.length === 1
@@ -244,7 +298,7 @@ function createJobs({
     return Number(format.duration) > 0 ? Number(format.duration) : null;
   }
 
-  async function extract(run, url, audioTrack, duration, wav) {
+  async function extract(run: Run, url: string, audioTrack: number, duration: number | null, wav: string): Promise<void> {
     const expected = duration && Math.min(duration, MAX_AUDIO_SECONDS);
     let seconds = 0;
     const { code, stderr } = await runTool(run, ffmpeg, [
@@ -270,18 +324,20 @@ function createJobs({
     if (seconds === 0) throw new JobError('no_audio', 'This audio track is empty.', MANUAL_HINT);
   }
 
-  async function sync(run, wav, srtFile) {
-    let answer = null;
+  async function sync(run: Run, wav: string, srtFile: string): Promise<Timing | null> {
+    const printed: { answer: Record<string, unknown> | null } = { answer: null };
     const { code } = await runTool(run, python,
-      [SCRIPT, wav, srtFile, path.join(run.dir, 'out.srt'), ffmpeg], (line) => {
+      [SCRIPT, wav, srtFile, path.join(path.dirname(wav), 'out.srt'), ffmpeg], (line) => {
         try {
-          const message = JSON.parse(line);
-          if (message && 'ok' in message) answer = message;
-          else setProgress(run, message?.progress);
+          const message: unknown = JSON.parse(line);
+          if (!isObject(message)) return;
+          if ('ok' in message) printed.answer = message;
+          else setProgress(run, message.progress);
         } catch { /* not ours */ }
       });
     if (!running(run)) return null;
-    if (code !== 0 || !answer || (answer.ok !== true && !['no_match', 'different_cut'].includes(answer.reason))) {
+    const { answer } = printed;
+    if (code !== 0 || !answer || (answer.ok !== true && answer.reason !== 'no_match' && answer.reason !== 'different_cut')) {
       throw new JobError('sync_failed', 'ffsubsync stopped with an error.', 'Try again, or fix the timing by hand.');
     }
     const { ok, a, b } = answer;
@@ -289,14 +345,14 @@ function createJobs({
       throw new JobError('different_cut', 'Parts of this subtitle are off by different amounts. It was probably made for a different cut of the video. Nothing was changed.',
         'Try a subtitle whose name is closer to your file.');
     }
-    if (ok !== true || !Number.isFinite(a) || !Number.isFinite(b)
+    if (ok !== true || !isFiniteNumber(a) || !isFiniteNumber(b)
       || a < MIN_SPEED || a > MAX_SPEED || Math.abs(b) > MAX_OFFSET) {
       throw new JobError('no_match', 'The subtitle could not be matched to the speech in this video. Nothing was changed.', MANUAL_HINT);
     }
     return { a, b: Math.round(b * 1000) / 1000 };
   }
 
-  async function runStages(run, { srt, url, audioTrack }) {
+  async function runStages(run: Run, { srt, url, audioTrack }: StageInput): Promise<Timing | null> {
     const cues = parse(srt);
     if (cues.length === 0) throw new JobError('empty_subtitle', 'This subtitle has no lines to sync.', 'Choose another subtitle.');
     run.dir = fs.mkdtempSync(path.join(tmpRoot, `${TMP_PREFIX}${process.pid}-`));
@@ -313,15 +369,15 @@ function createJobs({
     return sync(run, wav, srtFile);
   }
 
-  async function work(run, input) {
+  async function work(run: Run, input: StageInput): Promise<void> {
     try {
-      let result;
+      let result: Timing | null;
       try {
         result = await runStages(run, input);
       } finally {
         if (run.dir) removeDir(run.dir);
       }
-      if (!running(run)) return;
+      if (!running(run) || !result) return; // there is always a result while the job runs
       clearTimeout(run.timer);
       run.saving = true; // too late to cancel
       try {
@@ -336,7 +392,7 @@ function createJobs({
       if (!running(run)) return;
       if (error instanceof JobError) end(run, 'failed', error);
       else {
-        log(`Sync job ${run.job.id} hit ${error.code ?? error.name}`);
+        log(`Sync job ${run.job.id} hit ${errorCode(error) ?? (error instanceof Error ? error.name : typeof error)}`);
         end(run, 'failed', new JobError('unexpected', 'Auto-sync hit an unexpected problem.', 'Try again, or fix the timing by hand.'));
       }
     } finally {
@@ -344,7 +400,7 @@ function createJobs({
     }
   }
 
-  async function start({ subId, srt, url, audioTrack = 0 }) {
+  async function start({ subId, srt, url, audioTrack = 0 }: JobInput): Promise<Job> {
     const link = checkLink(url);
     if (!Number.isInteger(audioTrack) || audioTrack < 0 || audioTrack > 99) {
       throw new JobError('bad_audio_track', 'The audio track must be a whole number, zero or more.', null, 400);
@@ -364,7 +420,7 @@ function createJobs({
     } finally {
       starting = false;
     }
-    const run = {
+    const run: Run = {
       children: new Set(),
       job: {
         id: randomBytes(8).toString('hex'), subId, status: 'running', stage: 'checking', progress: null, error: null, result: null,
@@ -381,14 +437,14 @@ function createJobs({
     return view(run);
   }
 
-  function cancel(id) {
+  function cancel(id: string): Job | null {
     if (last?.job.id !== id) return null;
     if (running(last) && !last.saving) abort(last, 'cancelled');
     return view(last);
   }
 
   // For shutdown, when nothing can be awaited: no grace period.
-  function stopAll() {
+  function stopAll(): void {
     stopped = true;
     for (const run of active) {
       if (running(run) && !run.saving) end(run, 'cancelled');
@@ -401,7 +457,5 @@ function createJobs({
     }
   }
 
-  return { tools, start, current: () => view(last), cancel, stopAll };
+  return { tools, start, current: () => last && view(last), cancel, stopAll };
 }
-
-module.exports = { createJobs, JobError };

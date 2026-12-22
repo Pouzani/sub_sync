@@ -1,30 +1,40 @@
-'use strict';
-
-const path = require('node:path');
-const express = require('express');
-const { createAddonRouter } = require('./src/addon');
-const { createApi } = require('./src/api');
-const { createJobs } = require('./src/jobs');
-const { createSource, SourceError } = require('./src/source');
-const { parse, serialize } = require('./src/srt');
-const { Store } = require('./src/store');
-const { apply } = require('./src/timing');
+import type { Server } from 'node:http';
+import path from 'node:path';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import { createAddonRouter } from './addon';
+import { createApi } from './api';
+import { createJobs } from './jobs';
+import { ROOT } from './paths';
+import { createSource, SourceError, type Source } from './source';
+import { parse, serialize } from './srt';
+import { Store, type Release } from './store';
+import { apply } from './timing';
+import type { Cue, JobHooks, JobRunner, Log } from './types';
+import { fieldsOf } from './untrusted';
 
 const HOST = '127.0.0.1';
 
 // Lines pushed completely before the start would otherwise flash at 0:00.
-function visible(cues) {
+function visible(cues: Cue[]): Cue[] {
   const shown = cues.filter((cue) => cue.end > 0);
   return shown.length > 0 ? shown : cues;
 }
 
-// `jobs` is a function that makes the job runner, because the runner needs onResult.
-function createApp({ port, dataDir, source = createSource(), jobs: makeJobs = createJobs, log = console.log }) {
+export interface AppOptions {
+  port: number;
+  dataDir: string;
+  source?: Source;
+  /** Makes the job runner. A function, because the runner needs onResult. */
+  jobs?: (hooks: JobHooks) => JobRunner;
+  log?: Log;
+}
+
+export function createApp({ port, dataDir, source = createSource(), jobs: makeJobs = createJobs, log = console.log }: AppOptions): Express {
   const app = express();
   const store = new Store(dataDir);
-  const downloads = new Map(); // subtitle id -> download in progress
-  const jobReleases = new Map(); // subtitle id -> release its last job listened to
-  const served = new Map(); // subtitle id -> revision Stremio last loaded
+  const downloads = new Map<string, Promise<string>>(); // subtitle id -> download in progress
+  const jobReleases = new Map<string, Release | undefined>(); // subtitle id -> release its last job listened to
+  const served = new Map<string, number>(); // subtitle id -> revision Stremio last loaded
   const hosts = [`${HOST}:${port}`, `localhost:${port}`];
 
   const jobs = makeJobs({
@@ -38,21 +48,25 @@ function createApp({ port, dataDir, source = createSource(), jobs: makeJobs = cr
   app.locals.jobs = jobs;
 
   // The untouched SRT text: from disk, else downloaded once and kept.
-  async function loadOriginal(id) {
+  async function loadOriginal(id: string): Promise<string> {
     const saved = store.readOriginal(id);
     if (saved !== null) return saved;
-    if (!downloads.has(id)) {
-      const { url, lang } = store.subtitle(id);
-      downloads.set(id, source.download(url, lang).then((text) => {
+    let download = downloads.get(id);
+    if (!download) {
+      const subtitle = store.subtitle(id);
+      if (!subtitle) throw new TypeError('Unknown subtitle');
+      const { url, lang } = subtitle;
+      download = source.download(url, lang).then((text) => {
         try {
           store.writeOriginal(id, text);
         } catch (error) {
-          log(`Could not keep a copy of subtitle ${id} (${error.code})`);
+          log(`Could not keep a copy of subtitle ${id} (${fieldsOf(error).code})`);
         }
         return text;
-      }).finally(() => downloads.delete(id)));
+      }).finally(() => downloads.delete(id));
+      downloads.set(id, download);
     }
-    return downloads.get(id);
+    return download;
   }
 
   app.disable('x-powered-by');
@@ -60,7 +74,7 @@ function createApp({ port, dataDir, source = createSource(), jobs: makeJobs = cr
 
   // Stops other sites from reaching this server through a renamed address.
   app.use((req, res, next) => {
-    if (hosts.includes(req.get('Host'))) return next();
+    if (hosts.includes(req.get('Host') ?? '')) return next();
     res.status(403).type('text').send('Open SubSync at its own address.');
   });
 
@@ -86,61 +100,69 @@ function createApp({ port, dataDir, source = createSource(), jobs: makeJobs = cr
       res.set('Content-Type', 'application/x-subrip; charset=utf-8').send(body);
     } catch (error) {
       const known = error instanceof SourceError;
-      log(`Subtitle ${id} failed: ${error.message}`);
+      log(`Subtitle ${id} failed: ${fieldsOf(error).message}`);
       res.status(known ? 502 : 500).type('text').send(known ? error.message : 'SubSync hit an unexpected problem.');
     }
   });
 
-  app.use(express.static(path.join(__dirname, 'public'), {
-    setHeaders: (res) => res.set({
-      'Cache-Control': 'no-cache',
-      'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-      'X-Content-Type-Options': 'nosniff',
-    }),
-  }));
+  // The page, then its compiled scripts.
+  for (const folder of ['public', path.join('dist', 'web')]) {
+    app.use(express.static(path.join(ROOT, folder), {
+      setHeaders: (res: Response) => res.set({
+        'Cache-Control': 'no-cache',
+        'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        'X-Content-Type-Options': 'nosniff',
+      }),
+    }));
+  }
 
   app.use(createAddonRouter({ store, source, baseUrl: `http://${HOST}:${port}`, log }));
-  app.use((error, req, res, next) => {
-    const status = error.status ?? (error instanceof URIError ? 400 : 500);
-    if (status >= 500) log(`Request failed: ${error.code ?? error.name}`);
+  app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const { status: given, code, name } = fieldsOf(error);
+    const status = typeof given === 'number' ? given : (error instanceof URIError ? 400 : 500);
+    if (status >= 500) log(`Request failed: ${code ?? name}`);
     res.status(status).type('text').send(status >= 500 ? 'SubSync hit an unexpected problem.' : 'Bad request.');
   });
   return app;
 }
 
 // True when the program on this port is another SubSync.
-async function isSubSync(port) {
+async function isSubSync(port: number): Promise<boolean> {
   try {
     const response = await fetch(`http://${HOST}:${port}/manifest.json`, { signal: AbortSignal.timeout(2000) });
-    return (await response.json()).id === 'local.subsync';
+    return fieldsOf(await response.json()).id === 'local.subsync';
   } catch {
     return false;
   }
 }
 
-function start() {
+export function start(): Server {
   const port = Number(process.env.PORT ?? 7000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     console.error('PORT must be a number between 1 and 65535.');
     process.exit(1);
   }
-  const dataDir = process.env.SUBSYNC_DATA ?? path.join(__dirname, 'data');
-  let app;
+  const dataDir = process.env.SUBSYNC_DATA ?? path.join(ROOT, 'data');
+  let app: Express;
   try {
     app = createApp({ port, dataDir });
   } catch (error) {
-    if (!error.code) throw error;
-    console.error(`SubSync cannot use its data folder (${error.code}): ${dataDir}`);
+    const { code } = fieldsOf(error);
+    if (!code) throw error;
+    console.error(`SubSync cannot use its data folder (${code}): ${dataDir}`);
     process.exit(1);
   }
   // Runs on every way out, crashes included, so no ffmpeg is left behind.
-  process.on('exit', () => app.locals.jobs.stopAll());
+  process.on('exit', () => {
+    const jobs: JobRunner = app.locals.jobs; // Express does not type its locals
+    jobs.stopAll();
+  });
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(0));
   const server = app.listen(port, HOST, () => {
     console.log(`SubSync is running.\n\n  Control page:   http://${HOST}:${port}` +
       `\n  Stremio addon:  http://${HOST}:${port}/manifest.json\n\nPress Control+C to stop.\n`);
   });
-  server.on('error', async (error) => {
+  server.on('error', async (error: NodeJS.ErrnoException) => {
     if (error.code !== 'EADDRINUSE') throw error;
     // Two copies would overwrite each other's corrections.
     if (await isSubSync(port)) {
@@ -157,5 +179,3 @@ function start() {
 }
 
 if (require.main === module) start();
-
-module.exports = { createApp, start };

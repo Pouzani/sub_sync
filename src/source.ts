@@ -1,7 +1,9 @@
-'use strict';
 // Talks to OpenSubtitles v3 (subtitles) and Cinemeta (video names).
 
-const { decode, parse, serialize } = require('./srt');
+import type { Language } from './api-types';
+import { decode, parse, serialize } from './srt';
+import { fieldsOf, isList } from './untrusted';
+import type { VideoExtra } from './types';
 
 const SUBTITLES = 'https://opensubtitles-v3.strem.io';
 const CINEMETA = 'https://v3-cinemeta.strem.io';
@@ -10,16 +12,46 @@ const CACHE_MS = 10 * 60 * 1000;
 const MAX_REDIRECTS = 5;
 const MAX_BYTES = 5 * 1024 * 1024;
 // The source says "fra" for French. Stremio accepts either code.
-const LANGUAGES = { eng: 'eng', fre: 'fre', fra: 'fre', ara: 'ara' };
+const LANGUAGES: Record<string, Language> = { eng: 'eng', fre: 'fre', fra: 'fre', ara: 'ara' };
 
-class SourceError extends Error {}
+export class SourceError extends Error {}
 
-function createSource({ fetch = globalThis.fetch } = {}) {
-  const cache = new Map();
+export interface SourceSubtitle {
+  upstreamId: string;
+  url: string;
+  lang: Language;
+  release: string;
+  hashMatch: boolean;
+}
 
-  async function get(url) {
+export interface Source {
+  list(type: string, videoId: string, extra?: VideoExtra): Promise<SourceSubtitle[]>;
+  /** Returns clean UTF-8 SRT text. */
+  download(url: string, lang: Language): Promise<string>;
+  videoName(type: string, videoId: string): Promise<string | null>;
+}
+
+export interface SourceOptions {
+  fetch?: (url: string, init?: RequestInit) => Promise<Response>;
+}
+
+/** An entry of the subtitle list that SubSync can use. The other fields are optional extras. */
+interface UpstreamItem extends Record<string, unknown> {
+  url: string;
+}
+
+// String() because a property name is always turned into text.
+function isUsable(item: unknown): item is UpstreamItem {
+  const { id, url, lang } = fieldsOf(item);
+  return Boolean(id) && typeof url === 'string' && Object.hasOwn(LANGUAGES, String(lang));
+}
+
+export function createSource({ fetch = globalThis.fetch }: SourceOptions = {}): Source {
+  const cache = new Map<string, { at: number; subtitles: SourceSubtitle[] }>();
+
+  async function get(url: string): Promise<Response> {
     const signal = AbortSignal.timeout(TIMEOUT_MS);
-    let response;
+    let response: Response | undefined;
     let next = url;
     // Follows redirects by hand, so that each one is checked.
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
@@ -35,11 +67,11 @@ function createSource({ fetch = globalThis.fetch } = {}) {
       if (!location) break;
       next = URL.canParse(location, next) ? new URL(location, next).href : '';
     }
-    if (!response.ok) throw new SourceError(`The subtitle source answered with error ${response.status}.`);
+    if (!response?.ok) throw new SourceError(`The subtitle source answered with error ${response?.status}.`);
     return response;
   }
 
-  async function json(url) {
+  async function json(url: string): Promise<unknown> {
     try {
       return await (await get(url)).json();
     } catch (error) {
@@ -48,7 +80,7 @@ function createSource({ fetch = globalThis.fetch } = {}) {
     }
   }
 
-  async function list(type, videoId, { videoHash, videoSize } = {}) {
+  async function list(type: string, videoId: string, { videoHash, videoSize }: VideoExtra = {}): Promise<SourceSubtitle[]> {
     const extra = videoHash && videoSize
       ? `/videoHash=${encodeURIComponent(videoHash)}&videoSize=${encodeURIComponent(videoSize)}` : '';
     const url = `${SUBTITLES}/subtitles/${type}/${encodeURIComponent(videoId)}${extra}.json`;
@@ -56,29 +88,33 @@ function createSource({ fetch = globalThis.fetch } = {}) {
     if (hit && Date.now() - hit.at < CACHE_MS) return hit.subtitles;
 
     const [, season, episode] = videoId.split(':').map(Number);
-    const body = await json(url);
-    if (!Array.isArray(body?.subtitles)) throw new SourceError('The subtitle source sent an answer that could not be read.');
-    const subtitles = body.subtitles
-      .filter((item) => item && item.id && typeof item.url === 'string' && Object.hasOwn(LANGUAGES, item.lang))
+    const { subtitles: items } = fieldsOf(await json(url));
+    if (!isList(items)) throw new SourceError('The subtitle source sent an answer that could not be read.');
+    const subtitles = items
+      .filter(isUsable)
       .filter((item) => season === undefined || !item.episode || (item.season === season && item.episode === episode))
       .map((item) => ({
         upstreamId: String(item.id),
         url: item.url,
-        lang: LANGUAGES[item.lang],
+        lang: LANGUAGES[String(item.lang)],
         release: String(item.movieReleaseName || item.subtitleFileName || `Subtitle ${item.id}`).trim(),
         hashMatch: item.m === 'h',
       }));
-    if (cache.size >= 100) cache.delete(cache.keys().next().value);
+    if (cache.size >= 100) {
+      const [oldest] = cache.keys();
+      cache.delete(oldest);
+    }
     cache.set(url, { at: Date.now(), subtitles });
     return subtitles;
   }
 
   // Returns clean UTF-8 SRT text.
-  async function download(url, lang) {
+  async function download(url: string, lang: Language): Promise<string> {
     const response = await get(url);
-    const chunks = [];
+    const chunks: Uint8Array[] = [];
     let size = 0;
     try {
+      if (!response.body) throw new TypeError('The answer has no body.');
       for await (const chunk of response.body) {
         size += chunk.length;
         if (size > MAX_BYTES) break;
@@ -93,15 +129,14 @@ function createSource({ fetch = globalThis.fetch } = {}) {
     return serialize(cues);
   }
 
-  async function videoName(type, videoId) {
+  async function videoName(type: string, videoId: string): Promise<string | null> {
     const [imdbId, season, episode] = videoId.split(':');
-    const { meta } = await json(`${CINEMETA}/meta/${type}/${imdbId}.json`);
-    if (!meta?.name) return null;
-    if (!season) return meta.name;
-    return `${meta.name}, season ${season} episode ${episode}`;
+    const { meta } = fieldsOf(await json(`${CINEMETA}/meta/${type}/${imdbId}.json`));
+    const { name } = fieldsOf(meta);
+    if (!name) return null;
+    if (!season) return String(name);
+    return `${name}, season ${season} episode ${episode}`;
   }
 
   return { list, download, videoName };
 }
-
-module.exports = { createSource, SourceError };

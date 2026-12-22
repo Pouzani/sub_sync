@@ -1,22 +1,25 @@
-'use strict';
 // SRT text handling. Times are seconds. Nothing here knows about the server.
+
+import type { Language } from './api-types';
+import type { Cue } from './types';
 
 const TIME = String.raw`(\d{1,3}):(\d{1,2}):(\d{1,2})(?:[,.](\d{1,3}))?`;
 const TIMING_LINE = new RegExp(String.raw`^\s*${TIME}\s*-->\s*${TIME}`);
 
-function toSeconds(h, m, s, fraction = '0') {
+// Takes the four groups of TIME. The fraction can be missing.
+function toSeconds([h, m, s, fraction = '0']: string[]): number {
   return Number(h) * 3600 + Number(m) * 60 + Number(s) + Number(fraction.padEnd(3, '0')) / 1000;
 }
 
-function formatTime(seconds) {
+export function formatTime(seconds: number): string {
   const ms = Math.max(0, Math.round(seconds * 1000));
-  const pad = (n, width = 2) => String(n).padStart(width, '0');
+  const pad = (n: number, width = 2) => String(n).padStart(width, '0');
   return `${pad(Math.floor(ms / 3600000))}:${pad(Math.floor(ms / 60000) % 60)}:` +
     `${pad(Math.floor(ms / 1000) % 60)},${pad(ms % 1000, 3)}`;
 }
 
 // Subtitle files are usually UTF-8. Older ones use a Windows code page.
-function decode(buffer, lang) {
+export function decode(buffer: Buffer, lang?: Language): string {
   if (buffer[0] === 0xff && buffer[1] === 0xfe) return new TextDecoder('utf-16le').decode(buffer);
   if (buffer[0] === 0xfe && buffer[1] === 0xff) return new TextDecoder('utf-16be').decode(buffer);
   try {
@@ -33,15 +36,15 @@ function decode(buffer, lang) {
 
 // Reads whatever has a valid timing line and skips the rest, so one broken
 // block does not lose the file. Returns [{ start, end, text }].
-function parse(text) {
+export function parse(text: string): Cue[] {
   const lines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
-  const timings = [];
+  const timings: { at: number; match: RegExpExecArray }[] = [];
   lines.forEach((line, at) => {
     const match = TIMING_LINE.exec(line);
     if (match) timings.push({ at, match });
   });
 
-  const cues = [];
+  const cues: Cue[] = [];
   timings.forEach(({ at, match }, i) => {
     let stop = i + 1 < timings.length ? timings[i + 1].at : lines.length;
     // The line directly above the next timing line is that cue's number.
@@ -52,17 +55,15 @@ function parse(text) {
     }
     const body = lines.slice(at + 1, stop).filter((line) => line.trim() !== '');
     if (body.length === 0) return;
-    const start = toSeconds(...match.slice(1, 5));
-    const end = Math.max(start, toSeconds(...match.slice(5, 9)));
+    const start = toSeconds(match.slice(1, 5));
+    const end = Math.max(start, toSeconds(match.slice(5, 9)));
     cues.push({ start, end, text: body.join('\n') });
   });
   return cues;
 }
 
-function serialize(cues) {
+export function serialize(cues: Cue[]): string {
   return cues
     .map((cue, i) => `${i + 1}\n${formatTime(cue.start)} --> ${formatTime(cue.end)}\n${cue.text}\n`)
     .join('\n');
 }
-
-module.exports = { decode, parse, serialize, formatTime };

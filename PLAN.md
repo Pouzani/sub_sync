@@ -81,9 +81,9 @@ No two agents edit the same file. The lead owns the contract, `package.json`, in
 
 | Owner | Files |
 |---|---|
-| Backend | `server.js`, `src/addon.js`, `src/api.js`, `src/source.js` (OpenSubtitles), `src/store.js` |
-| Sync | `src/srt.js`, `src/timing.js`, `src/jobs.js`, `scripts/run_ffsubsync.py` |
-| Frontend | `public/index.html`, `public/style.css`, `public/app.js` |
+| Backend | `src/server.ts`, `src/addon.ts`, `src/api.ts`, `src/source.ts` (OpenSubtitles), `src/store.ts` |
+| Sync | `src/srt.ts`, `src/timing.ts`, `src/jobs.ts`, `scripts/run_ffsubsync.py` |
+| Frontend | `public/index.html`, `public/style.css`, `web/*.ts` |
 | QA | `test/qa/`. Reports issues, does not fix them |
 
 Each owner writes unit tests in `test/` for their own files, with Node's built-in runner. Saved data goes in `data/`: one JSON file, written atomically, and the original SRT files.

@@ -1,7 +1,8 @@
-'use strict';
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { IDENTITY, MAX_SPEED, MIN_SPEED, TimingError, apply, nudge, onePoint, twoPoint } = require('../src/timing');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { IDENTITY, MAX_SPEED, MIN_SPEED, TimingError, apply, nudge, onePoint, twoPoint } from '../src/timing';
+import type { Point } from '../src/timing';
+import type { Cue } from '../src/types';
 
 const cues = [{ start: 1, end: 2, text: 'a' }, { start: 10, end: 12, text: 'b' }];
 
@@ -23,7 +24,7 @@ test('times below zero become zero, and nudging back loses nothing', () => {
 
 // A two hour film with a line every 40 seconds.
 const film = Array.from({ length: 180 }, (_, i) => ({ start: 5 + i * 40, end: 7 + i * 40, text: String(i) }));
-const worstError = (fixed) => Math.max(...fixed.map((cue, i) => Math.max(
+const worstError = (fixed: Cue[]) => Math.max(...fixed.map((cue, i) => Math.max(
   Math.abs(cue.start - film[i].start), Math.abs(cue.end - film[i].end))));
 
 test('one point fixes a subtitle that is 3 seconds late', () => {
@@ -42,7 +43,7 @@ test('one point keeps the speed and replaces the shift', () => {
 test('two points fix 23.976 against 25 fps from the first line to the last', () => {
   for (const speed of [23.976 / 25, 25 / 23.976]) {
     const drifted = apply(film, { a: speed, b: 3 });
-    const at = (i) => ({ old: drifted[i].start, heard: film[i].start });
+    const at = (i: number): Point => ({ old: drifted[i].start, heard: film[i].start });
     for (const points of [[at(2), at(170)], [at(170), at(2)]]) {
       const correction = twoPoint(points);
       assert.ok(Math.abs(correction.a - 1 / speed) < 1e-9);
@@ -53,16 +54,19 @@ test('two points fix 23.976 against 25 fps from the first line to the last', () 
 });
 
 test('bad times, equal lines and impossible speeds are refused', () => {
-  const refused = (code, run) => assert.throws(run, (error) =>
+  const refused = (code: string, run: () => void) => assert.throws(run, (error: unknown) =>
     error instanceof TimingError && error.code === code && error.message.length > 10);
   const good = { old: 10, heard: 12 };
-  for (const bad of [NaN, Infinity, -1, '5', null, undefined]) {
+  // The casts are the point of these cases: values that the types forbid.
+  for (const value of [NaN, Infinity, -1, '5', null, undefined]) {
+    const bad = value as number;
     refused('bad_time', () => onePoint(IDENTITY, { old: 1, heard: bad }));
     refused('bad_time', () => onePoint(IDENTITY, { old: bad, heard: 1 }));
     refused('bad_time', () => twoPoint([good, { old: bad, heard: 20 }]));
   }
-  refused('bad_time', () => onePoint(IDENTITY, undefined));
-  for (const points of [undefined, [], [good], [good, good, good]]) refused('bad_points', () => twoPoint(points));
+  const none: Point[] = [];
+  refused('bad_time', () => onePoint(IDENTITY, none[0])); // undefined
+  for (const points of [undefined, [], [good], [good, good, good]]) refused('bad_points', () => twoPoint(points as Point[]));
   refused('same_time', () => twoPoint([good, { old: 10, heard: 50 }]));
   refused('bad_speed', () => twoPoint([good, { old: 110, heard: 12 }]));
   refused('bad_speed', () => twoPoint([good, { old: 110, heard: 5 }]));

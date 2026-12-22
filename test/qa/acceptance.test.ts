@@ -1,21 +1,27 @@
-'use strict';
 // The acceptance criteria from PLAN.md, checked over HTTP against the real server.
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
-const fs = require('node:fs');
-const {
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import type { ServerResponse } from 'node:http';
+import path from 'node:path';
+import test from 'node:test';
+import type { Job, SubtitleView, Timing } from '../../src/api-types';
+import type { Cue } from '../../src/types';
+import {
   ROOT, tempDir, listen, startApp, worst, missingForAutoSync, makeFilm, apply, serialize, sleep,
-} = require('./helpers');
+} from './helpers';
+
+// The compiled program, next to these compiled tests.
+const SERVER = path.join(__dirname, '..', '..', 'src', 'server.js');
 
 // Two hours, a line every 7.3 seconds.
 const LONG = Array.from({ length: 980 }, (_, i) => ({ start: 12 + i * 7.3, end: 14.5 + i * 7.3, text: `Line ${i}` }));
-const wrong = (truth, correction) => serialize(apply(truth, correction));
+const wrong = (truth: Cue[], correction: Timing) => serialize(apply(truth, correction));
 
 test('one-point brings a subtitle that is 3 s late back within 0.1 s', async (t) => {
   const app = await startApp(t, { dataDir: tempDir(t), files: { late: wrong(LONG, { a: 1, b: 3 }) } });
   assert.ok(worst(await app.served(app.ids.late), LONG) > 2.9);
-  const { status, body } = await app.json(`/api/subtitles/${app.ids.late}/one-point`, { cue: 400, heard: LONG[400].start });
+  const { status, body } = await app.json<SubtitleView>(`/api/subtitles/${app.ids.late}/one-point`, { cue: 400, heard: LONG[400].start });
   assert.equal(status, 200);
   assert.equal(body.correction.method, 'one-point');
   const error = worst(await app.served(app.ids.late), LONG);
@@ -43,13 +49,13 @@ test('corrections survive a restart of the real program, with the subtitle sourc
   const before = await app.served(id);
   await app.stop();
 
-  const child = spawn(process.execPath, ['server.js'], {
+  const child = spawn(process.execPath, [SERVER], {
     cwd: ROOT, env: { ...process.env, PORT: String(app.port), SUBSYNC_DATA: dataDir }, stdio: ['ignore', 'pipe', 'inherit'],
   });
   t.after(() => child.kill('SIGKILL'));
   await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('exit', reject); });
   assert.deepEqual(await app.served(id), before);
-  const undone = await app.json(`/api/subtitles/${id}/undo`, {});
+  const undone = await app.json<SubtitleView>(`/api/subtitles/${id}/undo`, {});
   assert.equal(undone.body.correction.method, 'one-point');
   assert.ok(worst(await app.served(id), LONG) <= 0.001);
 });
@@ -59,21 +65,21 @@ test('auto-sync with real tools', { skip: missingForAutoSync() }, async (t) => {
   const dataDir = tempDir(t);
   const { video, truth } = makeFilm(tempDir(t));
   const size = fs.statSync(video).size;
-  const sockets = new Set();
+  const sockets = new Set<ServerResponse>();
   const media = await listen(t, (req, res) => {
     sockets.add(res);
-    if (req.url.startsWith('/film')) {
+    if (req.url?.startsWith('/film')) {
       res.setHeader('Content-Length', size);
       return fs.createReadStream(video).pipe(res);
     }
-    if (req.url.startsWith('/slow')) { // sends a part, then nothing
+    if (req.url?.startsWith('/slow')) { // sends a part, then nothing
       res.setHeader('Content-Length', size);
       return fs.createReadStream(video, { end: Math.floor(size / 2) }).pipe(res, { end: false });
     }
     res.statusCode = 403;
     return res.end();
   });
-  const link = (name) => `http://127.0.0.1:${media.port}/${name}?token=SECRETTOKEN`;
+  const link = (name: string) => `http://127.0.0.1:${media.port}/${name}?token=SECRETTOKEN`;
   const app = await startApp(t, {
     dataDir,
     files: {
@@ -94,22 +100,22 @@ test('auto-sync with real tools', { skip: missingForAutoSync() }, async (t) => {
   const id = app.ids.late;
   await app.json(`/api/subtitles/${id}/nudge`, { seconds: 0.1 });
   const before = await app.served(id);
-  const correction = async () => (await app.json('/api/state')).body.subtitles.find((subtitle) => subtitle.id === id).correction;
+  const correction = async () => (await app.state()).subtitles.find((subtitle) => subtitle.id === id)?.correction;
   const saved = await correction();
 
-  assert.equal((await app.job(id, link('refused'))).error.code, 'http_error');
-  assert.equal((await app.job(app.ids.far, link('film'))).error.code, 'no_match');
+  assert.equal((await app.job(id, link('refused'))).error?.code, 'http_error');
+  assert.equal((await app.job(app.ids.far, link('film'))).error?.code, 'no_match');
   await app.json('/api/jobs', { subId: id, url: link('slow') });
-  while ((await app.json('/api/state')).body.job.stage !== 'extracting') await sleep(20);
+  while ((await app.state()).job?.stage !== 'extracting') await sleep(20);
   assert.equal((await app.json('/api/jobs', { subId: id, url: link('film') })).status, 409);
-  const { job } = (await app.json('/api/state')).body;
-  assert.equal((await app.json(`/api/jobs/${job.id}`, undefined, 'DELETE')).body.status, 'cancelled');
+  const { job } = await app.state();
+  assert.equal((await app.json<Job>(`/api/jobs/${job?.id}`, undefined, 'DELETE')).body.status, 'cancelled');
 
   assert.deepEqual(await app.served(id), before);
   assert.deepEqual(await correction(), saved);
   assert.equal(worst(await app.served(app.ids.far), apply(truth, { a: 1, b: 75 })) < 0.002, true);
   for (let i = 0; i < 100 && fs.readdirSync(tmpRoot).length; i += 1) await sleep(50);
   assert.deepEqual(fs.readdirSync(tmpRoot), [], 'temporary files are deleted');
-  const everything = [app.logs.join('\n'), fs.readFileSync(`${dataDir}/store.json`, 'utf8'), JSON.stringify((await app.json('/api/state')).body)].join('\n');
+  const everything = [app.logs.join('\n'), fs.readFileSync(`${dataDir}/store.json`, 'utf8'), JSON.stringify(await app.state())].join('\n');
   assert.doesNotMatch(everything, /SECRETTOKEN/);
 });

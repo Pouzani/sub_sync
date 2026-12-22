@@ -1,15 +1,20 @@
-'use strict';
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { execFile, execFileSync, spawnSync } = require('node:child_process');
-const fs = require('node:fs');
-const http = require('node:http');
-const os = require('node:os');
-const path = require('node:path');
-const { setTimeout: sleep } = require('node:timers/promises');
-const { createJobs, JobError } = require('../src/jobs');
-const { formatTime, serialize } = require('../src/srt');
-const { apply } = require('../src/timing');
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import type { ExecFileException } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { Job, Timing } from '../src/api-types';
+import { createJobs, JobError } from '../src/jobs';
+import type { JobOptions } from '../src/jobs';
+import { ROOT } from '../src/paths';
+import { formatTime, serialize } from '../src/srt';
+import { apply } from '../src/timing';
+import type { Cue, JobInput, JobRunner } from '../src/types';
 
 const LINK = 'http://127.0.0.1:11470/SECRETHASH/3?token=SECRETTOKEN';
 const SRT = serialize([{ start: 1, end: 2, text: 'مرحبا' }, { start: 4, end: 6, text: 'Bonjour' }]);
@@ -21,22 +26,27 @@ const SYNC_OK = 'echo \'{"progress": 0.5}\'; echo \'{"ok": true, "a": 1.0427, "b
 const HANG = 'sleep 300 & echo $! >> "$PIDS"; echo $$ >> "$PIDS"; wait';
 const STUBBORN = `trap '' TERM; (while :; do sleep 0.2; done) & echo $! >> "$PIDS"; echo $$ >> "$PIDS"; while :; do sleep 0.2; done`;
 
-function setup(t, { ffprobe = PROBE_OK, ffmpeg = FFMPEG_OK, python = SYNC_OK, onResult, ...options } = {}) {
+type ToolName = 'ffprobe' | 'ffmpeg' | 'python';
+
+// The script of each fake tool, or null for a tool that is not installed.
+type SetupOptions = Partial<Omit<JobOptions, ToolName> & Record<ToolName, string | null>>;
+
+function setup(t: TestContext, { ffprobe = PROBE_OK, ffmpeg = FFMPEG_OK, python = SYNC_OK, onResult, ...options }: SetupOptions = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'subsync-test-'));
   const tmpRoot = path.join(root, 'tmp');
   const pids = path.join(root, 'pids');
   fs.mkdirSync(tmpRoot);
-  const tool = (name, body) => {
+  const tool = (name: string, body: string | null) => {
     if (body === null) return path.join(root, 'missing', name);
     const file = path.join(root, name);
     fs.writeFileSync(file, `#!/bin/sh\ncase "$*" in -version|*--check) exit 0;; esac\nPIDS='${pids}'\nROOT='${root}'\n${body}\n`, { mode: 0o755 });
     return file;
   };
-  const results = [];
-  const logs = [];
+  const results: [string, Timing][] = [];
+  const logs: string[] = [];
   const jobs = createJobs({
     onResult: onResult ?? ((...args) => { results.push(args); }),
-    log: (line) => logs.push(line),
+    log: (line) => { logs.push(line); },
     ffprobe: tool('ffprobe', ffprobe),
     ffmpeg: tool('ffmpeg', ffmpeg),
     python: tool('python', python),
@@ -50,13 +60,13 @@ function setup(t, { ffprobe = PROBE_OK, ffmpeg = FFMPEG_OK, python = SYNC_OK, on
   });
   return {
     jobs, results, logs, root, tmpRoot, tool,
-    start: (extra) => jobs.start({ subId: 's1', srt: SRT, url: LINK, ...extra }),
+    start: (extra?: Partial<JobInput>) => jobs.start({ subId: 's1', srt: SRT, url: LINK, ...extra }),
     pids: () => fs.readFileSync(pids, 'utf8').trim().split('\n').map(Number),
     clean: () => fs.readdirSync(tmpRoot).length === 0,
   };
 }
 
-async function until(check, what, ms = 5000) {
+async function until(check: () => boolean, what: string, ms = 5000) {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) assert.fail(`Waited too long for: ${what}`);
@@ -64,16 +74,22 @@ async function until(check, what, ms = 5000) {
   }
 }
 
-async function finished(jobs, ms) {
-  await until(() => jobs.current().status !== 'running', 'the job to end', ms);
-  return jobs.current();
+function current(jobs: JobRunner): Job {
+  const job = jobs.current();
+  assert.ok(job, 'there is a job');
+  return job;
+}
+
+async function finished(jobs: JobRunner, ms?: number) {
+  await until(() => current(jobs).status !== 'running', 'the job to end', ms);
+  return current(jobs);
 }
 
 // A dead process can stay listed as a zombie until something collects it.
-const isRunning = (pid) => !/^(Z.*)?$/.test(spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
-const allDead = (pids) => pids.every((pid) => !isRunning(pid));
+const isRunning = (pid: number) => !/^(Z.*)?$/.test(spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
+const allDead = (pids: number[]) => pids.every((pid) => !isRunning(pid));
 
-const refused = (code, status) => (error) => {
+const refused = (code: string, status: number) => (error: unknown) => {
   assert.ok(error instanceof JobError);
   assert.equal(error.code, code);
   assert.equal(error.status, status);
@@ -82,11 +98,11 @@ const refused = (code, status) => (error) => {
 };
 
 test('a good job reports each stage, saves once and cleans up', async (t) => {
-  const seen = [];
+  const seen: [string, Timing, Job['status'], boolean][] = [];
   const env = setup(t, {
     ffmpeg: `${FFMPEG_OK}; echo "$TMPDIR" > "$ROOT/tmpdir"`,
     python: `cp "$3" "$ROOT/given.srt"; ${SYNC_OK}`,
-    onResult: (...args) => seen.push([...args, env.jobs.current().status, env.clean()]),
+    onResult: (...args) => { seen.push([...args, current(env.jobs).status, env.clean()]); },
   });
   const job = await env.start({ audioTrack: 1 });
   assert.deepEqual({ ...job, id: 'x' }, {
@@ -100,32 +116,34 @@ test('a good job reports each stage, saves once and cleans up', async (t) => {
   assert.deepEqual(seen, [['s1', { a: 1.0427, b: -3.06 }, 'running', true]]);
   assert.equal(fs.readFileSync(path.join(env.root, 'given.srt'), 'utf8'), SRT, 'Arabic arrives as UTF-8');
   assert.ok(fs.readFileSync(path.join(env.root, 'tmpdir'), 'utf8').startsWith(env.tmpRoot));
-  assert.equal(env.jobs.cancel(job.id).status, 'done', 'cancel after the end changes nothing');
-  assert.equal(env.jobs.cancel('other'), null);
+  assert.equal((await env.jobs.cancel(job.id))?.status, 'done', 'cancel after the end changes nothing');
+  assert.equal(await env.jobs.cancel('other'), null);
 });
 
 test('progress follows the extracted time', async (t) => {
   const { jobs, start } = setup(t, { ffmpeg: `echo out_time_us=25000000; ${HANG}` });
   const { id } = await start();
-  await until(() => jobs.current().progress === 0.25, 'progress');
-  assert.equal(jobs.current().stage, 'extracting');
+  await until(() => current(jobs).progress === 0.25, 'progress');
+  assert.equal(current(jobs).stage, 'extracting');
   jobs.cancel(id);
 });
 
 test('bad links are refused before anything starts', async (t) => {
   const { jobs, start } = setup(t);
-  await assert.rejects(start({ url: 'magnet:?xt=urn:btih:SECRET' }), (error) => {
+  await assert.rejects(start({ url: 'magnet:?xt=urn:btih:SECRET' }), (error: unknown) => {
+    assert.ok(error instanceof JobError && error.hint);
     assert.match(error.hint, /Copy stream link/);
     assert.match(error.hint, /not "Copy magnet link"/);
     return refused('magnet_link', 400)(error);
   });
+  // The casts are the point of these cases: values that the types forbid.
   for (const url of [undefined, null, 5, {}, '', 'SECRET', 'file:///etc/SECRET', '/etc/SECRET', '-i', 'http:', 'http://',
     'http:///SECRET', 'http:SECRET', 'http://a:SECRET/', 'ftp://a/SECRET', 'concat:http://a/SECRET', 'stremio://a/SECRET',
     'http://a/SECRET\n-y', 'http://a/\0SECRET', `http://a/${'x'.repeat(9000)}`]) {
-    await assert.rejects(start({ url }), refused('bad_link', 400), String(url).slice(0, 40));
+    await assert.rejects(start({ url: url as string }), refused('bad_link', 400), String(url).slice(0, 40));
   }
   for (const audioTrack of [-1, 1.5, '1', NaN, null, 1000]) {
-    await assert.rejects(start({ audioTrack }), refused('bad_audio_track', 400));
+    await assert.rejects(start({ audioTrack: audioTrack as number }), refused('bad_audio_track', 400));
   }
   assert.equal(jobs.current(), null);
 });
@@ -140,7 +158,8 @@ test('the link reaches the tools as one argument, without a shell', async (t) =>
 test('one job at a time, even when two start together', async (t) => {
   const { jobs, start } = setup(t, { ffmpeg: HANG });
   const [first, second] = await Promise.allSettled([start(), start()]);
-  assert.equal(first.status, 'fulfilled');
+  assert.ok(first.status === 'fulfilled');
+  assert.ok(second.status === 'rejected');
   refused('job_running', 409)(second.reason);
   await assert.rejects(start(), refused('job_running', 409));
   jobs.cancel(first.value.id);
@@ -164,8 +183,8 @@ test('problems with the link each get their own error, without the link', async 
     const job = await finished(jobs);
     assert.equal(job.status, 'failed');
     assert.equal(job.stage, 'checking');
-    assert.equal(job.error.code, code, text);
-    assert.ok(job.error.message && job.error.hint);
+    assert.equal(job.error?.code, code, text);
+    assert.ok(job.error?.message && job.error.hint);
     assert.doesNotMatch(JSON.stringify([job, logs]), /SECRET/);
     assert.ok(clean());
     assert.deepEqual(results, []);
@@ -175,10 +194,11 @@ test('problems with the link each get their own error, without the link', async 
 test('missing audio and missing audio tracks are explained', async (t) => {
   const silent = setup(t, { ffprobe: `echo '{"streams":[],"format":{}}'` });
   await silent.start();
-  assert.equal((await finished(silent.jobs)).error.code, 'no_audio');
+  assert.equal((await finished(silent.jobs)).error?.code, 'no_audio');
   const two = setup(t);
   await two.start({ audioTrack: 2 });
   const { error } = await finished(two.jobs);
+  assert.ok(error);
   assert.equal(error.code, 'no_such_audio_track');
   assert.match(error.message, /2 audio tracks/);
 });
@@ -188,7 +208,7 @@ test('a download that breaks half way fails although ffmpeg exits with 0', async
   await start();
   const job = await finished(jobs);
   assert.equal(job.stage, 'extracting');
-  assert.equal(job.error.code, 'interrupted');
+  assert.equal(job.error?.code, 'interrupted');
 });
 
 test('only a clear answer from ffsubsync counts', async (t) => {
@@ -210,7 +230,7 @@ test('only a clear answer from ffsubsync counts', async (t) => {
     await start();
     const job = await finished(jobs);
     assert.equal(job.status, 'failed', python);
-    assert.equal(job.error.code, code, python);
+    assert.equal(job.error?.code, code, python);
     assert.equal(job.result, null);
     assert.deepEqual(results, []);
     assert.ok(clean());
@@ -221,7 +241,7 @@ test('only a clear answer from ffsubsync counts', async (t) => {
 test('an empty subtitle fails instead of "succeeding"', async (t) => {
   const { jobs, start } = setup(t);
   await start({ srt: '' });
-  assert.equal((await finished(jobs)).error.code, 'empty_subtitle');
+  assert.equal((await finished(jobs)).error?.code, 'empty_subtitle');
 });
 
 test('a result that cannot be saved is a failed job', async (t) => {
@@ -229,24 +249,25 @@ test('a result that cannot be saved is a failed job', async (t) => {
     const { jobs, start } = setup(t, { onResult });
     await start();
     const job = await finished(jobs);
-    assert.equal(job.error.code, 'save_failed');
+    assert.equal(job.error?.code, 'save_failed');
     assert.doesNotMatch(JSON.stringify(job), /SECRET/);
   }
 });
 
-for (const [stage, tool] of [['checking', 'ffprobe'], ['extracting', 'ffmpeg'], ['syncing', 'python']]) {
+const STAGES: [Job['stage'], ToolName][] = [['checking', 'ffprobe'], ['extracting', 'ffmpeg'], ['syncing', 'python']];
+for (const [stage, tool] of STAGES) {
   test(`cancel while ${stage} ends the tool and its children`, async (t) => {
     const env = setup(t, { [tool]: HANG });
     const { id } = await env.start();
     await until(() => fs.existsSync(path.join(env.root, 'pids')) && env.pids().length === 2, 'the tool to start');
     const pids = env.pids();
     assert.ok(pids.every(isRunning));
-    assert.equal(env.jobs.current().stage, stage);
-    assert.equal(env.jobs.cancel(id).status, 'cancelled');
+    assert.equal(current(env.jobs).stage, stage);
+    assert.equal((await env.jobs.cancel(id))?.status, 'cancelled');
     await until(env.clean, 'the folder to go');
     assert.ok(allDead(pids));
-    assert.equal(env.jobs.current().status, 'cancelled');
-    assert.equal(env.jobs.current().error, null);
+    assert.equal(current(env.jobs).status, 'cancelled');
+    assert.equal(current(env.jobs).error, null);
     assert.deepEqual(env.results, []);
   });
 }
@@ -270,8 +291,8 @@ test('a result that arrives after cancel is not applied', async (t) => {
   await until(env.clean, 'the folder to go');
   await sleep(50);
   assert.deepEqual(env.results, []);
-  assert.equal(env.jobs.current().status, 'cancelled');
-  assert.equal(env.jobs.current().result, null);
+  assert.equal(current(env.jobs).status, 'cancelled');
+  assert.equal(current(env.jobs).result, null);
 });
 
 test('a job that takes too long is stopped', async (t) => {
@@ -279,7 +300,7 @@ test('a job that takes too long is stopped', async (t) => {
   await env.start();
   const job = await finished(env.jobs);
   assert.equal(job.status, 'failed');
-  assert.equal(job.error.code, 'timeout');
+  assert.equal(job.error?.code, 'timeout');
   await until(env.clean, 'the folder to go');
   assert.ok(allDead(env.pids()));
   assert.deepEqual(env.results, []);
@@ -291,7 +312,7 @@ test('stopAll ends everything before it returns', async (t) => {
   await until(() => fs.existsSync(path.join(env.root, 'pids')) && env.pids().length === 2, 'the tool to start');
   env.jobs.stopAll();
   assert.ok(env.clean());
-  assert.equal(env.jobs.current().status, 'cancelled');
+  assert.equal(current(env.jobs).status, 'cancelled');
   await until(() => allDead(env.pids()), 'the tools to die', 1000);
   await sleep(50);
   assert.ok(env.clean());
@@ -301,10 +322,10 @@ test('stopAll ends everything before it returns', async (t) => {
 test('missing tools are reported, and noticed once installed', async (t) => {
   const noProbe = setup(t, { ffprobe: null });
   assert.deepEqual(await noProbe.jobs.tools(), { ffmpeg: false, ffsubsync: true });
-  await assert.rejects(noProbe.start(), (error) => refused('missing_tools', 503)(error) && /ffmpeg/.test(error.message));
+  await assert.rejects(noProbe.start(), (error: unknown) => refused('missing_tools', 503)(error) && error instanceof JobError && /ffmpeg/.test(error.message));
   const env = setup(t, { python: null });
   assert.deepEqual(await env.jobs.tools(), { ffmpeg: true, ffsubsync: false });
-  await assert.rejects(env.start(), (error) => refused('missing_tools', 503)(error) && /ffsubsync/.test(error.message));
+  await assert.rejects(env.start(), (error: unknown) => refused('missing_tools', 503)(error) && error instanceof JobError && /ffsubsync/.test(error.message));
   fs.mkdirSync(path.join(env.root, 'missing'));
   fs.copyFileSync(env.tool('later', SYNC_OK), path.join(env.root, 'missing', 'python'));
   assert.equal((await env.start()).status, 'running');
@@ -318,6 +339,7 @@ test('a tool that disappears after the check is reported', async (t) => {
   fs.rmSync(path.join(env.root, 'ffmpeg'));
   await env.start();
   const job = await finished(env.jobs);
+  assert.ok(job.error);
   assert.equal(job.error.code, 'missing_tools');
   assert.match(job.error.message, /ffmpeg/);
 });
@@ -339,8 +361,8 @@ test('folders of a crashed SubSync are removed, others are kept', (t) => {
 
 // ---- Real tools ----
 
-const has = (command, args) => spawnSync(command, args).status === 0;
-const PYTHON = process.env.SUBSYNC_PYTHON || path.join(__dirname, '..', '.venv', 'bin', 'python');
+const has = (command: string, args: string[]) => spawnSync(command, args).status === 0;
+const PYTHON = process.env.SUBSYNC_PYTHON || path.join(ROOT, '.venv', 'bin', 'python');
 const voice = has('espeak-ng', ['--version']) ? 'espeak-ng' : process.platform === 'darwin' && fs.existsSync('/usr/bin/say') ? 'say' : null;
 const noFfmpeg = !has('ffmpeg', ['-version']) || !has('ffprobe', ['-version'])
   ? 'ffmpeg and ffprobe are not installed' : false;
@@ -351,17 +373,19 @@ const SENTENCES = ['Why would anyone want to live out here?', 'I did not think y
   'Where did you put the keys to the old car this morning?', 'Good morning.', 'We should leave before the rain starts, or stay all night.',
   'Nobody told me about it.', 'She said the train was late again, and I believed her.', 'Run!', 'There is nothing left to say about that evening.'];
 
-async function serve(t, handler) {
+async function serve(t: TestContext, handler: http.RequestListener) {
   const server = http.createServer(handler);
-  await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
   t.after(() => { server.close(); server.closeAllConnections(); });
-  return `http://127.0.0.1:${server.address().port}`;
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  return `http://127.0.0.1:${address.port}`;
 }
 
-function realJobs(t, options) {
+function realJobs(t: TestContext, options: Partial<JobOptions> = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'subsync-test-'));
-  const results = [];
-  const jobs = createJobs({ onResult: (id, result) => { results.push(result); }, python: PYTHON, tmpRoot: root, ...options });
+  const results: Timing[] = [];
+  const jobs = createJobs({ onResult: (_id, result) => { results.push(result); }, python: PYTHON, tmpRoot: root, ...options });
   t.after(() => {
     jobs.stopAll();
     fs.rmSync(root, { recursive: true, force: true });
@@ -370,6 +394,7 @@ function realJobs(t, options) {
 }
 
 test('real tools: speech in the second audio track fixes a shifted and a stretched subtitle', { skip: noSync }, async (t) => {
+  assert.ok(voice);
   const { jobs, results, root } = realJobs(t);
   const RATE = 16000;
   const media = fs.mkdtempSync(path.join(os.tmpdir(), 'subsync-test-'));
@@ -379,10 +404,10 @@ test('real tools: speech in the second audio track fixes a shifted and a stretch
     execFileSync(voice, voice === 'say' ? ['-o', file, '--data-format=LEI16@16000', text] : ['-w', file, text]);
     return execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-ac', '1', '-ar', String(RATE), '-f', 's16le', '-']);
   });
-  const parts = [];
-  const truth = [];
+  const parts: Buffer[] = [];
+  const truth: Cue[] = [];
   let at = 0;
-  const add = (pcm) => { parts.push(pcm); at += pcm.length / 2 / RATE; };
+  const add = (pcm: Buffer) => { parts.push(pcm); at += pcm.length / 2 / RATE; };
   for (let i = 0; at < 100; i += 1) {
     add(Buffer.alloc(2 * Math.round(RATE * (0.5 + ((i * 7) % 11) * 0.35))));
     const start = at;
@@ -394,7 +419,7 @@ test('real tools: speech in the second audio track fixes a shifted and a stretch
   fs.writeFileSync(pcm, Buffer.concat(parts));
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=160x90:r=5', '-f', 'lavfi', '-i', 'sine=300',
     '-f', 's16le', '-ar', String(RATE), '-ac', '1', '-i', pcm, '-map', '0', '-map', '1', '-map', '2', '-t', String(at), '-c:a', 'aac', video]);
-  const base = await serve(t, (req, res) => {
+  const base = await serve(t, (_req, res) => {
     res.setHeader('Content-Length', fs.statSync(video).size);
     fs.createReadStream(video).pipe(res);
   });
@@ -404,7 +429,9 @@ test('real tools: speech in the second audio track fixes a shifted and a stretch
     await jobs.start({ subId: 's', srt, url: `${base}/video`, audioTrack: 1 });
     const job = await finished(jobs, 30000);
     assert.equal(job.status, 'done', JSON.stringify(job.error));
-    const residual = Math.max(...apply(apply(truth, wrong), results.at(-1)).map((cue, i) => Math.abs(cue.start - truth[i].start)));
+    const result = results.at(-1);
+    assert.ok(result);
+    const residual = Math.max(...apply(apply(truth, wrong), result).map((cue, i) => Math.abs(cue.start - truth[i].start)));
     t.diagnostic(`shift ${wrong.b} s, speed ${wrong.a.toFixed(4)}: residual ${residual.toFixed(3)} s`);
     assert.ok(residual < 0.5, `residual ${residual}`);
   }
@@ -421,21 +448,21 @@ test('real tools: a playlist cannot open local files, and bad servers are explai
   const segment = path.join(media, 'segment.ts');
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=300', '-t', '60', '-c:a', 'mp2', segment]);
   const bytes = fs.readFileSync(segment);
-  const playlist = (uri) => `#EXTM3U\n#EXT-X-TARGETDURATION:60\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:60,\n${uri}\n#EXT-X-ENDLIST\n`;
+  const playlist = (uri: string) => `#EXTM3U\n#EXT-X-TARGETDURATION:60\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:60,\n${uri}\n#EXT-X-ENDLIST\n`;
   let drops = 0;
   const base = await serve(t, (req, res) => {
-    const from = Number(/bytes=(\d+)-/.exec(req.headers.range)?.[1] ?? 0);
+    const from = Number(/bytes=(\d+)-/.exec(req.headers.range ?? '')?.[1] ?? 0);
     const half = Math.floor(bytes.length / 2);
     const part = () => {
       res.setHeader('Content-Length', bytes.length);
       res.write(bytes.subarray(0, half));
     };
-    const ranged = (end) => {
+    const ranged = (end: number) => {
       res.writeHead(206, { 'Accept-Ranges': 'bytes', 'Content-Length': bytes.length - from,
         'Content-Range': `bytes ${from}-${bytes.length - 1}/${bytes.length}` });
       res.write(bytes.subarray(from, Math.max(from, end)));
     };
-    ({
+    const routes: Record<string, (() => void) | undefined> = {
       '/hostile.m3u8': () => res.end(playlist(`file://${segment}`)),
       '/good.m3u8': () => res.end(playlist('/segment.ts')),
       '/segment.ts': () => res.end(bytes),
@@ -453,11 +480,12 @@ test('real tools: a playlist cannot open local files, and bad servers are explai
           setTimeout(() => res.destroy(), 50);
         }
       },
-    }[req.url] ?? (() => { res.statusCode = 404; res.end(); }))();
+    };
+    (routes[req.url ?? ''] ?? (() => { res.statusCode = 404; res.end(); }))();
   });
 
   // The control: with "file" allowed the same playlist opens, so the list is what stops it.
-  const control = await new Promise((resolve) => {
+  const control = await new Promise<{ error: ExecFileException | null; stdout: string }>((resolve) => {
     execFile('ffprobe', ['-v', 'error', '-protocol_whitelist', 'http,https,tcp,tls,crypto,file',
       '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', `${base}/hostile.m3u8`], (error, stdout) => resolve({ error, stdout }));
   });
@@ -468,7 +496,7 @@ test('real tools: a playlist cannot open local files, and bad servers are explai
   const python = path.join(media, 'python');
   fs.writeFileSync(python, `#!/bin/sh\ncase "$*" in *--check) exit 0;; esac\n${SYNC_OK}\n`, { mode: 0o755 });
   const { jobs, root } = realJobs(t, { python, stallMs: 1000 });
-  const run = async (url) => {
+  const run = async (url: string) => {
     await jobs.start({ subId: 's', srt: SRT, url });
     return finished(jobs, 20000);
   };
@@ -485,7 +513,7 @@ test('real tools: a playlist cannot open local files, and bad servers are explai
     const { status, stage, error } = await run(url);
     t.diagnostic(`${url.split('/').pop()}: ${stage}, ${error?.code}`);
     assert.equal(status, 'failed');
-    assert.match(error.code, /^(interrupted|link_timeout|unreachable)$/);
+    assert.match(error?.code ?? '', /^(interrupted|link_timeout|unreachable)$/);
   }
   assert.deepEqual(fs.readdirSync(root), []);
 });

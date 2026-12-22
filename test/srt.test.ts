@@ -1,7 +1,6 @@
-'use strict';
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { decode, parse, serialize, formatTime } = require('../src/srt');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { decode, parse, serialize, formatTime } from '../src/srt';
 
 const SAMPLE = '1\n00:00:01,000 --> 00:00:02,500\nHello\nthere\n\n2\n01:02:03,004 --> 01:02:04,000\n42\n';
 

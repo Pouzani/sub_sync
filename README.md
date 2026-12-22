@@ -75,4 +75,5 @@ It corrects a constant offset and a steady drift. It refuses a result it does no
 - Stream links can contain private tokens. SubSync never saves or logs them. While auto-sync runs, the link is visible to other programs on your Mac in the list of running processes.
 - Subtitles come from Stremio's OpenSubtitles v3 service and titles from its Cinemeta service, so both see which title you are watching, as with Stremio's own addons.
 - To stop SubSync, press Control+C in its window. To remove it, uninstall the addon in Stremio and delete this folder.
+- SubSync is written in TypeScript: the server is in `src`, the page in `web`. `npm start` compiles both into `dist`. The small part that calls ffsubsync is Python, because ffsubsync is.
 - Run the tests with `npm test`.

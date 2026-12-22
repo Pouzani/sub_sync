@@ -1,42 +1,81 @@
 // The "Match lines" section: pick one or two lines and say when they were heard.
 
+import type { CueView } from '../src/api-types';
+import { $, messageOf } from './dom.js';
 import { clock, latinDigits, parseTime, plainText, searchable } from './format.js';
 
 const MAX_SHOWN = 100;
-const $ = (id) => document.getElementById(id);
 
-export function createMatch({ request, change, say, offlineMessage }) {
-  let subId = null;
-  let cues = null; // null while loading or after an error
-  let loadFailed = null; // null, 'offline' or 'error'
+// The names of the places on the page that can show a message.
+export type Place = 'auto' | 'nudge' | 'match' | 'reset';
+
+// One line of the subtitle and when it was heard.
+export interface PointInput {
+  cue: number;
+  heard: number;
+}
+
+export interface MatchOptions {
+  request(path: `/subtitles/${string}/cues`): Promise<{ cues: CueView[] }>;
+  change(action: 'one-point', body: PointInput, place: Place): Promise<void>;
+  change(action: 'two-point', body: { points: PointInput[] }, place: Place): Promise<void>;
+  say(text: string, isError?: boolean, place?: Place): void;
+  offlineMessage: string;
+}
+
+export interface Match {
+  show(id: string, isNewVideo: boolean): void;
+}
+
+interface SearchCue {
+  index: number;
+  clock: string;
+  text: string;
+  search: string;
+}
+
+interface Line {
+  readonly picked: SearchCue | null;
+  refilter(): void;
+  unpick(): void;
+  clear(): void;
+  focus(): void;
+  read(other?: Line): PointInput | null;
+  focusError(): void;
+}
+
+export function createMatch({ request, change, say, offlineMessage }: MatchOptions): Match {
+  let subId: string | null = null;
+  let cues: SearchCue[] | null = null; // null while loading or after an error
+  let loadFailed: 'offline' | 'error' | null = null;
   let sending = false;
-  const lines = [1, 2].map(createLine);
+  const lines = [1, 2].map((number) => createLine(number));
 
-  function element(tag, className, text) {
+  function element(tag: 'li' | 'span', className: string, text: string): HTMLElement {
     const node = document.createElement(tag);
     node.className = className;
     node.textContent = text;
     return node;
   }
 
-  function createLine(number) {
-    const at = (name) => $(`${name}-${number}`);
-    const search = at('search');
+  function createLine(number: number): Line {
+    const at = (name: string) => $(`${name}-${number}`);
+    const search = $(`search-${number}`, HTMLInputElement);
     const list = at('list');
-    const heard = at('heard');
-    let picked = null;
-    let shown = [];
+    const heard = $(`heard-${number}`, HTMLInputElement);
+    let picked: SearchCue | null = null;
+    let shown: SearchCue[] = [];
     let active = -1;
 
     const isOpen = () => !at('popup').hidden;
 
-    function setError(name, text) {
+    function setError(name: 'search' | 'heard', text: string) {
       at(`${name}-error`).textContent = text;
       at(`${name}-error`).hidden = text === '';
       at(name).setAttribute('aria-invalid', String(text !== ''));
     }
 
-    function setActive(index) {
+    function setActive(index: number) {
       list.children[active]?.setAttribute('aria-selected', 'false');
       active = index;
       const option = list.children[active];
@@ -88,7 +127,7 @@ export function createMatch({ request, change, say, offlineMessage }) {
       search.setAttribute('aria-expanded', 'true');
     }
 
-    function pick(cue) {
+    function pick(cue: SearchCue | null) {
       picked = cue;
       close();
       at('finder').hidden = Boolean(cue);
@@ -99,7 +138,7 @@ export function createMatch({ request, change, say, offlineMessage }) {
       setError('search', '');
     }
 
-    function choose(cue) {
+    function choose(cue: SearchCue) {
       pick(cue);
       heard.focus();
     }
@@ -130,7 +169,8 @@ export function createMatch({ request, change, say, offlineMessage }) {
     // Keeps the focus in the search field while the list is used.
     at('popup').addEventListener('mousedown', (event) => event.preventDefault());
     list.addEventListener('click', (event) => {
-      const index = [...list.children].indexOf(event.target.closest('li'));
+      const option = event.target instanceof Element ? event.target.closest('li') : null;
+      const index = option ? [...list.children].indexOf(option) : -1;
       if (index >= 0) choose(shown[index]);
     });
     at('change').addEventListener('click', () => {
@@ -157,13 +197,13 @@ export function createMatch({ request, change, say, offlineMessage }) {
       },
       focus: () => (picked ? heard : search).focus(),
       // Returns { cue, heard }, or null after showing what is missing.
-      read(other) {
+      read(other?: Line) {
         const { seconds, error } = parseTime(heard.value);
         let missing = picked ? '' : 'Choose the line you heard.';
         if (picked && picked === other?.picked) missing = 'Choose two different lines.';
         setError('search', missing);
         setError('heard', error ?? '');
-        if (missing || error) return null;
+        if (missing || !picked || error !== undefined) return null;
         return { cue: picked.index, heard: seconds };
       },
       focusError() {
@@ -183,12 +223,12 @@ export function createMatch({ request, change, say, offlineMessage }) {
       if (id !== subId) return;
       cues = data.cues
         .map((cue) => ({ index: cue.index, clock: clock(cue.start), text: plainText(cue.text) }))
-        .filter((cue) => cue.text !== '');
-      for (const cue of cues) cue.search = searchable(cue.text);
+        .filter((cue) => cue.text !== '')
+        .map((cue) => ({ ...cue, search: searchable(cue.text) }));
     } catch (error) {
       if (id !== subId) return;
       loadFailed = error instanceof TypeError ? 'offline' : 'error';
-      $('cues-error-text').textContent = loadFailed === 'offline' ? offlineMessage : error.message;
+      $('cues-error-text').textContent = loadFailed === 'offline' ? offlineMessage : messageOf(error);
     }
     renderLoading();
   }
@@ -200,7 +240,7 @@ export function createMatch({ request, change, say, offlineMessage }) {
     for (const line of lines) line.refilter();
   }
 
-  function showSecond(visible) {
+  function showSecond(visible: boolean) {
     $('line-2').hidden = !visible;
     $('add-line').hidden = visible;
     $('legend-1').textContent = visible ? 'First line' : 'Line';
@@ -222,9 +262,10 @@ export function createMatch({ request, change, say, offlineMessage }) {
     if (sending) return;
     say('');
     const used = $('line-2').hidden ? [lines[0]] : lines;
-    const points = used.map((line, index) => line.read(used[index - 1]));
-    const wrong = points.indexOf(null);
+    const answers = used.map((line, index) => line.read(used[index - 1]));
+    const wrong = answers.indexOf(null);
     if (wrong >= 0) return used[wrong].focusError();
+    const points = answers.filter((answer) => answer !== null);
     sending = true;
     if (points.length === 1) await change('one-point', points[0], 'match');
     else await change('two-point', { points }, 'match');
@@ -233,7 +274,7 @@ export function createMatch({ request, change, say, offlineMessage }) {
 
   return {
     // Called on every poll, so it does nothing unless something changed.
-    show(id, isNewVideo) {
+    show(id: string, isNewVideo: boolean) {
       if (isNewVideo) {
         for (const line of lines) line.clear();
         showSecond(false);

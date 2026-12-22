@@ -1,15 +1,16 @@
-'use strict';
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
-const { once } = require('node:events');
-const fs = require('node:fs');
-const http = require('node:http');
-const os = require('node:os');
-const path = require('node:path');
-const { createApp } = require('../server');
-const { createSource } = require('../src/source');
-const { Store } = require('../src/store');
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test, { type TestContext } from 'node:test';
+import type { ApiError, CueView, Job, State, SubtitleView, Timing, Tools } from '../src/api-types';
+import { createApp } from '../src/server';
+import { createSource } from '../src/source';
+import { Store } from '../src/store';
+import type { JobHooks, JobInput, JobRunner } from '../src/types';
 
 const SRT = '1\n00:00:01,000 --> 00:00:02,000\nمرحبا\n\n2\n00:00:10,000 --> 00:00:11,000\nتشغيل\n';
 const LIST = [
@@ -20,8 +21,8 @@ const LIST = [
 ];
 
 // Stands in for the internet. Set `online.up = false` to unplug it.
-function fakeFetch(online) {
-  return async (url) => {
+function fakeFetch(online: { up: boolean; downloads: number }) {
+  return async (url: string): Promise<Response> => {
     if (!online.up) throw new TypeError('offline');
     if (url.includes('cinemeta')) return Response.json({ meta: { name: 'Film' } });
     if (url.startsWith('https://files.test/')) {
@@ -34,76 +35,121 @@ function fakeFetch(online) {
 }
 
 // Stands in for the job runner. Tests decide how each job ends.
-function fakeJobs() {
-  const fake = { started: [], error: null, stopped: 0, tools: async () => ({ ffmpeg: true, ffsubsync: true }) };
-  let job = null;
-  const end = (changes) => { job = { ...job, ...changes }; };
-  fake.finish = (result) => { fake.onResult(job.subId, result); end({ status: 'done', result }); };
-  fake.failJob = () => end({ status: 'failed', error: { code: 'poor_match', message: 'No match.', hint: 'Try nudge.' } });
-  fake.make = ({ onResult }) => {
-    fake.onResult = onResult;
-    return {
-      tools: () => fake.tools(),
-      current: () => job,
-      async start(options) {
-        if (fake.error) throw fake.error;
-        fake.started.push(options);
-        const { subId } = options;
-        job = { id: `job${fake.started.length}`, subId, status: 'running', stage: 'checking', progress: null, error: null, result: null };
-        return job;
-      },
-      cancel(id) {
-        if (job?.id !== id) return null;
-        end({ status: 'cancelled' });
-        return job;
-      },
-      stopAll() { fake.stopped += 1; },
-    };
+interface FakeJobs {
+  started: JobInput[];
+  error: Error | null;
+  stopped: number;
+  tools(): Promise<Tools>;
+  finish(result: Timing): void;
+  failJob(): void;
+  make(hooks: JobHooks): JobRunner;
+}
+
+function fakeJobs(): FakeJobs {
+  let job: Job | null = null;
+  let hooks: JobHooks | null = null;
+  const end = (changes: Partial<Job>): Job => {
+    assert.ok(job, 'a job was started');
+    job = { ...job, ...changes };
+    return job;
+  };
+  const fake: FakeJobs = {
+    started: [],
+    error: null,
+    stopped: 0,
+    tools: async () => ({ ffmpeg: true, ffsubsync: true }),
+    finish(result) {
+      assert.ok(job && hooks, 'a job was started');
+      hooks.onResult(job.subId, result);
+      end({ status: 'done', result });
+    },
+    failJob() {
+      end({ status: 'failed', error: { code: 'poor_match', message: 'No match.', hint: 'Try nudge.' } });
+    },
+    make(given) {
+      hooks = given;
+      return runner;
+    },
+  };
+  const runner: JobRunner = {
+    tools: () => fake.tools(),
+    current: () => job,
+    async start(options) {
+      if (fake.error) throw fake.error;
+      fake.started.push(options);
+      const { subId } = options;
+      job = { id: `job${fake.started.length}`, subId, status: 'running', stage: 'checking', progress: null, error: null, result: null };
+      return job;
+    },
+    cancel(id) {
+      if (job?.id !== id) return null;
+      return end({ status: 'cancelled' });
+    },
+    stopAll() { fake.stopped += 1; },
   };
   return fake;
 }
 
-const freePort = () => new Promise((resolve) => {
+// The port and address that a listening server got.
+function addressOf(server: http.Server) {
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  return address;
+}
+
+const freePort = () => new Promise<number>((resolve) => {
   const probe = http.createServer().listen(0, '127.0.0.1', () => {
-    const { port } = probe.address();
+    const { port } = addressOf(probe);
     probe.close(() => resolve(port));
   });
 });
 
-async function startApp(t, dataDir, jobs = fakeJobs()) {
+// The body of an answer. Its shape is not checked here: the tests compare the content.
+const read = async <T>(response: Response) => await response.json() as T;
+
+interface Listed {
+  id: string;
+  url: string;
+  lang: string;
+  label: string;
+}
+
+async function startApp(t: TestContext, dataDir: string, jobs = fakeJobs()) {
   const online = { up: true, downloads: 0 };
-  const logs = [];
+  const logs: string[] = [];
   const port = await freePort();
   const app = createApp({
     port, dataDir, source: createSource({ fetch: fakeFetch(online) }), jobs: jobs.make, log: (line) => logs.push(line),
   });
-  const server = await new Promise((resolve) => {
+  const server = await new Promise<http.Server>((resolve) => {
     const s = app.listen(port, '127.0.0.1', () => resolve(s));
   });
-  const stop = () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });
+  const stop = () => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); });
   t.after(stop);
   const base = `http://127.0.0.1:${port}`;
-  const get = async (url) => (await fetch(url.startsWith('http') ? url : base + url));
-  const post = (url, body, headers = {}) => fetch(base + url, {
+  const get = async (url: string) => (await fetch(url.startsWith('http') ? url : base + url));
+  const post = (url: string, body: unknown, headers: Record<string, string> = {}) => fetch(base + url, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
   });
-  const remove = (url, headers = {}) => fetch(base + url, { method: 'DELETE', headers });
-  const state = async () => (await get('/api/state')).json();
-  return { base, port, online, jobs, logs, get, post, remove, state, stop, address: () => server.address() };
+  const remove = (url: string, headers: Record<string, string> = {}) => fetch(base + url, { method: 'DELETE', headers });
+  const state = async () => read<State>(await get('/api/state'));
+  return { base, port, online, jobs, logs, get, post, remove, state, stop, address: () => addressOf(server) };
 }
 
-function tempDir(t) {
+type App = Awaited<ReturnType<typeof startApp>>;
+
+function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'subsync-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
-const EXTRA = (filename) => `/${`videoHash=abc123&videoSize=99&filename=${encodeURIComponent(filename)}`}`;
-const listed = async (app, extra = '') => (await (await app.get(`/subtitles/movie/tt1${extra}.json`)).json()).subtitles;
+const EXTRA = (filename: string) => `/${`videoHash=abc123&videoSize=99&filename=${encodeURIComponent(filename)}`}`;
+const listed = async (app: App, extra = '') => (await read<{ subtitles: Listed[] }>(await app.get(`/subtitles/movie/tt1${extra}.json`))).subtitles;
 
 test('nudge end to end: list, load, nudge, reload, undo, reset', async (t) => {
   const app = await startApp(t, tempDir(t));
-  assert.deepEqual((await (await app.get('/api/state')).json()).video, null);
+  assert.deepEqual((await read<State>(await app.get('/api/state'))).video, null);
 
   const subtitles = await listed(app, EXTRA('My Film & 100% / فيلم.mkv'));
   assert.deepEqual(subtitles.map(({ lang, label }) => [lang, label]), [
@@ -113,25 +159,25 @@ test('nudge end to end: list, load, nudge, reload, undo, reset', async (t) => {
   const original = await app.get(arabic.url);
   assert.equal(original.headers.get('cache-control'), 'no-store');
   assert.equal(original.headers.get('access-control-allow-origin'), '*');
-  assert.match(original.headers.get('content-type'), /utf-8/);
+  assert.match(original.headers.get('content-type') ?? '', /utf-8/);
   assert.equal(await original.text(), SRT);
 
-  let state = await (await app.get('/api/state')).json();
-  assert.equal(state.video.filename, 'My Film & 100% / فيلم.mkv');
+  let state = await read<State>(await app.get('/api/state'));
+  assert.equal(state.video?.filename, 'My Film & 100% / فيلم.mkv');
   assert.equal(state.selectedId, arabic.id);
-  assert.equal(state.subtitles.find(({ lang }) => lang === 'fre').hashMatch, true);
+  assert.equal(state.subtitles.find(({ lang }) => lang === 'fre')?.hashMatch, true);
 
-  let view = await (await app.post(`/api/subtitles/${arabic.id}/nudge`, { seconds: 1 })).json();
+  let view = await read<SubtitleView>(await app.post(`/api/subtitles/${arabic.id}/nudge`, { seconds: 1 }));
   assert.equal(view.upToDate, false);
-  view = await (await app.post(`/api/subtitles/${arabic.id}/nudge`, { seconds: -0.1 })).json();
+  view = await read<SubtitleView>(await app.post(`/api/subtitles/${arabic.id}/nudge`, { seconds: -0.1 }));
   assert.equal(view.correction.b, 0.9);
   // The same URL Stremio already holds must now return the new timing.
   assert.match(await (await app.get(arabic.url)).text(), /00:00:01,900 --> 00:00:02,900\nمرحبا/);
-  state = await (await app.get('/api/state')).json();
-  assert.equal(state.subtitles.find(({ id }) => id === arabic.id).upToDate, true);
+  state = await read<State>(await app.get('/api/state'));
+  assert.equal(state.subtitles.find(({ id }) => id === arabic.id)?.upToDate, true);
   assert.equal((await listed(app))[2].id, arabic.id);
 
-  view = await (await app.post(`/api/subtitles/${arabic.id}/undo`, {})).json();
+  view = await read<SubtitleView>(await app.post(`/api/subtitles/${arabic.id}/undo`, {}));
   assert.equal(view.correction.b, 1);
   assert.equal((await app.post(`/api/subtitles/${arabic.id}/undo`, {})).status, 409);
   await app.post(`/api/subtitles/${arabic.id}/reset`, {});
@@ -155,8 +201,8 @@ test('corrections survive a restart, even with the source down', async (t) => {
   assert.equal(again[0].id, english.id);
   assert.equal(again[0].label, 'SubSync (corrected): Film.BluRay');
   assert.match(await (await second.get(again[0].url)).text(), /00:00:02,000 --> 00:00:03,000/);
-  const state = await (await second.get('/api/state')).json();
-  assert.match(state.sourceError, /could not be reached/);
+  const state = await read<State>(await second.get('/api/state'));
+  assert.match(state.sourceError ?? '', /could not be reached/);
   assert.equal(state.subtitles[0].correction.b, 1);
   assert.equal((await second.get(again[1].url)).status, 502);
 });
@@ -165,7 +211,7 @@ test('warns when a correction came from another release', async (t) => {
   const app = await startApp(t, tempDir(t));
   const [english] = await listed(app, '/filename=one.mkv');
   await app.post(`/api/subtitles/${english.id}/nudge`, { seconds: 1 });
-  const other = async () => (await (await app.get('/api/state')).json()).subtitles[0].correction.otherRelease;
+  const other = async () => (await read<State>(await app.get('/api/state'))).subtitles[0].correction.otherRelease;
   await listed(app, '/videoHash=aa&videoSize=5&filename=one.mkv');
   assert.equal(await other(), false);
   await listed(app, '/filename=two.mkv');
@@ -194,10 +240,10 @@ test('other sites cannot use the control API', async (t) => {
   assert.equal(preflight.headers.get('access-control-allow-origin'), null);
   const state = await app.get('/api/state');
   assert.equal(state.headers.get('access-control-allow-origin'), null);
-  assert.equal((await (await app.get('/api/state')).json()).subtitles[0].correction.b, 0);
+  assert.equal((await read<State>(await app.get('/api/state'))).subtitles[0].correction.b, 0);
 
   // A page on another domain that points its name at 127.0.0.1.
-  const rebound = await new Promise((resolve) => http.get(
+  const rebound = await new Promise<number | undefined>((resolve) => http.get(
     { host: '127.0.0.1', port: app.port, path: '/api/state', headers: { Host: `evil.example:${app.port}` } },
     (response) => { response.resume(); resolve(response.statusCode); },
   ));
@@ -211,7 +257,7 @@ test('bad input gets a readable error and changes nothing', async (t) => {
   for (const seconds of [0, '1', null, 1e9]) {
     const response = await app.post(`/api/subtitles/${english.id}/nudge`, { seconds });
     assert.equal(response.status, 400);
-    assert.ok((await response.json()).error.message);
+    assert.ok((await read<{ error: ApiError }>(response)).error.message);
   }
   const broken = await fetch(`${app.base}/api/subtitles/${english.id}/nudge`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{',
@@ -220,13 +266,17 @@ test('bad input gets a readable error and changes nothing', async (t) => {
   assert.equal((await app.post('/api/subtitles/__proto__/nudge', { seconds: 1 })).status, 404);
   assert.equal((await app.get('/sub/..%2F..%2Fpackage.json')).status, 404);
   assert.equal((await app.get('/api/nothing')).status, 404);
-  assert.deepEqual((await (await app.get('/subtitles/movie/kitsu%3A1.json')).json()).subtitles, []);
+  assert.deepEqual((await read<{ subtitles: Listed[] }>(await app.get('/subtitles/movie/kitsu%3A1.json'))).subtitles, []);
 });
 
 const LINK = 'https://user:hunter2@video.test/film.mkv?token=SECRETTOKEN';
-const subtitleOf = async (app, id) => (await app.state()).subtitles.find((subtitle) => subtitle.id === id);
-async function expectError(response, status, code) {
-  const { error } = await response.json();
+const subtitleOf = async (app: App, id: string): Promise<SubtitleView> => {
+  const found = (await app.state()).subtitles.find((subtitle) => subtitle.id === id);
+  assert.ok(found, 'the subtitle is listed');
+  return found;
+};
+async function expectError(response: Response, status: number, code: string): Promise<ApiError> {
+  const { error } = await read<{ error: ApiError }>(response);
   assert.deepEqual([response.status, error.code], [status, code]);
   assert.ok(error.message);
   return error;
@@ -235,7 +285,7 @@ async function expectError(response, status, code) {
 test('cues show original times, whatever the correction', async (t) => {
   const app = await startApp(t, tempDir(t));
   const [english, french] = await listed(app);
-  const cues = async () => (await app.get(`/api/subtitles/${english.id}/cues`)).json();
+  const cues = async () => read<{ cues: CueView[] }>(await app.get(`/api/subtitles/${english.id}/cues`));
   const expected = { cues: [
     { index: 0, start: 1, end: 2, text: 'مرحبا' }, { index: 1, start: 10, end: 11, text: 'تشغيل' },
   ] };
@@ -265,14 +315,14 @@ test('one-point keeps the speed, two-point sets it, both work from the original 
   const app = await startApp(t, tempDir(t));
   const [english] = await listed(app);
   const base = `/api/subtitles/${english.id}`;
-  let view = await (await app.post(`${base}/two-point`, { points: [{ cue: 0, heard: 3 }, { cue: 1, heard: 12.9 }] })).json();
+  let view = await read<SubtitleView>(await app.post(`${base}/two-point`, { points: [{ cue: 0, heard: 3 }, { cue: 1, heard: 12.9 }] }));
   assert.ok(Math.abs(view.correction.a - 1.1) < 1e-9);
   assert.equal(view.correction.b, 1.9);
   assert.equal(view.correction.method, 'two-point');
   assert.match(await (await app.get(english.url)).text(), /00:00:03,000 --> .*\n.*\n\n2\n00:00:12,900 -->/);
 
   const response = await app.post(`${base}/one-point`, { cue: 1, heard: 20.25 });
-  view = await response.json();
+  view = await read<SubtitleView>(response);
   assert.equal(response.status, 200);
   assert.ok(Math.abs(view.correction.a - 1.1) < 1e-9);
   assert.equal(view.correction.b, 9.25);
@@ -280,7 +330,7 @@ test('one-point keeps the speed, two-point sets it, both work from the original 
   assert.equal(view.upToDate, false);
   assert.deepEqual(view, await subtitleOf(app, english.id));
 
-  view = await (await app.post(`${base}/undo`, {})).json();
+  view = await read<SubtitleView>(await app.post(`${base}/undo`, {}));
   assert.equal(view.correction.b, 1.9);
   assert.equal(view.correction.method, 'two-point');
 });
@@ -292,11 +342,12 @@ test('bad points get a readable error and change nothing', async (t) => {
   await app.post(`${base}/nudge`, { seconds: 1 });
   const before = await subtitleOf(app, english.id);
   const good = { cue: 0, heard: 1 };
-  for (const [body, code] of [
+  const refused: [unknown, string][] = [
     [{}, 'bad_cue'], [[], 'bad_cue'], [{ cue: '0', heard: 1 }, 'bad_cue'], [{ cue: 0.5, heard: 1 }, 'bad_cue'],
     [{ cue: 0 }, 'bad_heard'], [{ cue: 0, heard: '1' }, 'bad_heard'], [{ cue: 0, heard: -1 }, 'bad_heard'],
     [{ cue: 0, heard: 1e9 }, 'bad_heard'], [{ cue: 2, heard: 1 }, 'unknown_cue'], [{ cue: -1, heard: 1 }, 'unknown_cue'],
-  ]) {
+  ];
+  for (const [body, code] of refused) {
     await expectError(await app.post(`${base}/one-point`, body), 400, code);
     await expectError(await app.post(`${base}/two-point`, { points: [good, body] }), 400, code);
   }
@@ -307,7 +358,7 @@ test('bad points get a readable error and change nothing', async (t) => {
   // Same line twice, then a speed that is out of range. These come from timing.js.
   for (const second of [{ cue: 0, heard: 5 }, { cue: 1, heard: 100 }]) {
     const response = await app.post(`${base}/two-point`, { points: [good, second] });
-    const { error } = await response.json();
+    const { error } = await read<{ error: ApiError }>(response);
     assert.equal(response.status, 400);
     assert.ok(error.code && error.message);
   }
@@ -324,7 +375,7 @@ test('auto-sync saves its result, and undo brings back the previous correction',
 
   const response = await app.post('/api/jobs', { subId: english.id, url: `  ${LINK}\n`, audioTrack: 2 });
   assert.equal(response.status, 202);
-  const job = await response.json();
+  const job = await read<Job>(response);
   assert.deepEqual(app.jobs.started, [{ subId: english.id, srt: SRT, url: LINK, audioTrack: 2 }]);
   assert.deepEqual((await app.state()).job, job);
   assert.equal((await subtitleOf(app, english.id)).upToDate, true, 'nothing changes while it runs');
@@ -333,11 +384,11 @@ test('auto-sync saves its result, and undo brings back the previous correction',
   let subtitle = await subtitleOf(app, english.id);
   assert.deepEqual([subtitle.correction.a, subtitle.correction.b, subtitle.correction.method], [1.001, -0.5, 'auto']);
   assert.equal(subtitle.upToDate, false);
-  assert.equal((await app.state()).job.status, 'done');
+  assert.equal((await app.state()).job?.status, 'done');
   assert.match(await (await app.get(english.url)).text(), /00:00:00,501 --> 00:00:01,502/);
   assert.equal((await subtitleOf(app, english.id)).upToDate, true);
 
-  subtitle = await (await app.post(`/api/subtitles/${english.id}/undo`, {})).json();
+  subtitle = await read<SubtitleView>(await app.post(`/api/subtitles/${english.id}/undo`, {}));
   assert.deepEqual([subtitle.correction.a, subtitle.correction.b, subtitle.correction.method], [1, 1, 'nudge']);
   assert.equal(subtitle.upToDate, false);
 });
@@ -351,15 +402,15 @@ test('a failed or cancelled job changes nothing', async (t) => {
 
   await app.post('/api/jobs', { subId: english.id, url: LINK });
   app.jobs.failJob();
-  assert.equal((await app.state()).job.error.code, 'poor_match');
+  assert.equal((await app.state()).job?.error?.code, 'poor_match');
   assert.deepEqual(await subtitleOf(app, english.id), before);
 
-  const job = await (await app.post('/api/jobs', { subId: english.id, url: LINK })).json();
+  const job = await read<Job>(await app.post('/api/jobs', { subId: english.id, url: LINK }));
   await expectError(await app.remove('/api/jobs/other'), 404, 'unknown_job');
-  assert.equal((await app.state()).job.status, 'running');
+  assert.equal((await app.state()).job?.status, 'running');
   const cancelled = await app.remove(`/api/jobs/${job.id}`);
   assert.equal(cancelled.status, 200);
-  assert.equal((await cancelled.json()).status, 'cancelled');
+  assert.equal((await read<Job>(cancelled)).status, 'cancelled');
   assert.deepEqual(await subtitleOf(app, english.id), before);
   assert.match(await (await app.get(english.url)).text(), /00:00:02,000 -->/);
 });
@@ -368,16 +419,18 @@ test('bad job input never reaches the job runner, and its refusals are passed on
   const app = await startApp(t, tempDir(t));
   const [english] = await listed(app);
   const subId = english.id;
-  for (const [body, status, code] of [
+  const refused: [unknown, number, string][] = [
     [{ url: LINK }, 400, 'bad_subtitle'], [{ subId: 'nope', url: LINK }, 404, 'unknown_subtitle'],
     [{ subId: '__proto__', url: LINK }, 404, 'unknown_subtitle'],
     [{ subId }, 400, 'bad_link'], [{ subId, url: ' ' }, 400, 'bad_link'], [{ subId, url: [LINK] }, 400, 'bad_link'],
     [{ subId, url: LINK, audioTrack: -1 }, 400, 'bad_audio_track'],
     [{ subId, url: LINK, audioTrack: '1' }, 400, 'bad_audio_track'],
-  ]) await expectError(await app.post('/api/jobs', body), status, code);
+  ];
+  for (const [body, status, code] of refused) await expectError(await app.post('/api/jobs', body), status, code);
   assert.deepEqual(app.jobs.started, []);
 
-  for (const [status, code] of [[409, 'job_running'], [503, 'missing_tools'], [400, 'magnet_link']]) {
+  const refusals: [number, string][] = [[409, 'job_running'], [503, 'missing_tools'], [400, 'magnet_link']];
+  for (const [status, code] of refusals) {
     app.jobs.error = Object.assign(new Error('Readable.'), { status, code, hint: 'Do this.' });
     assert.deepEqual(await expectError(await app.post('/api/jobs', { subId, url: LINK }), status, code),
       { code, message: 'Readable.', hint: 'Do this.' });
@@ -385,12 +438,13 @@ test('bad job input never reaches the job runner, and its refusals are passed on
 });
 
 test('the link is never logged, returned or saved', async (t) => {
-  const printed = [];
-  for (const name of ['log', 'error', 'warn']) t.mock.method(console, name, (...args) => printed.push(args.join(' ')));
+  const printed: string[] = [];
+  const names: ('log' | 'error' | 'warn')[] = ['log', 'error', 'warn'];
+  for (const name of names) t.mock.method(console, name, (...args: unknown[]) => printed.push(args.join(' ')));
   const dir = tempDir(t);
   const app = await startApp(t, dir);
   const [english] = await listed(app);
-  const raw = (body) => fetch(`${app.base}/api/jobs`, {
+  const raw = (body: string) => fetch(`${app.base}/api/jobs`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
   });
   const answers = [
@@ -403,7 +457,7 @@ test('the link is never logged, returned or saved', async (t) => {
   assert.deepEqual(answers.map(({ status }) => status), [400, 400, 413, 404, 400]);
   app.jobs.error = new TypeError(`Unexpected trouble with ${LINK}\nand ${LINK}`);
   answers.push(await app.post('/api/jobs', { subId: english.id, url: LINK }));
-  assert.equal(answers.at(-1).status, 500);
+  assert.equal(answers.at(-1)?.status, 500);
   app.jobs.error = null;
   answers.push(await app.post('/api/jobs', { subId: english.id, url: LINK }), await app.get('/api/state'));
 
@@ -414,7 +468,10 @@ test('the link is never logged, returned or saved', async (t) => {
 });
 
 test('state answers quickly when the tool check is slow or broken', async (t) => {
-  for (const tools of [() => new Promise(() => {}), async () => { throw new Error('x'); }, () => { throw new Error('x'); }]) {
+  const checks: (() => Promise<Tools>)[] = [
+    () => new Promise(() => {}), async () => { throw new Error('x'); }, () => { throw new Error('x'); },
+  ];
+  for (const tools of checks) {
     const jobs = fakeJobs();
     jobs.tools = tools;
     const app = await startApp(t, tempDir(t), jobs);
@@ -437,14 +494,14 @@ test('other sites cannot use the new controls', async (t) => {
   const app = await startApp(t, tempDir(t));
   const [english] = await listed(app);
   const base = `/api/subtitles/${english.id}`;
-  const job = await (await app.post('/api/jobs', { subId: english.id, url: LINK })).json();
+  const job = await read<Job>(await app.post('/api/jobs', { subId: english.id, url: LINK }));
   const evil = { Origin: 'https://evil.example' };
-  const bodies = [
+  const bodies: [string, unknown][] = [
     [`${base}/one-point`, { cue: 0, heard: 5 }],
     [`${base}/two-point`, { points: [{ cue: 0, heard: 5 }, { cue: 1, heard: 14 }] }],
     ['/api/jobs', { subId: english.id, url: LINK }],
   ];
-  const refused = [];
+  const refused: Response[] = [];
   for (const [url, body] of bodies) {
     refused.push(await app.post(url, body, evil), await app.post(url, body, { 'Sec-Fetch-Site': 'cross-site' }));
     assert.equal((await app.post(url, body, { 'Content-Type': 'text/plain' })).status, 415);
@@ -459,7 +516,7 @@ test('other sites cannot use the new controls', async (t) => {
     assert.equal(response.headers.get('access-control-allow-origin'), null);
   }
   assert.equal(app.jobs.started.length, 1);
-  assert.equal((await app.state()).job.status, 'running');
+  assert.equal((await app.state()).job?.status, 'running');
   assert.equal((await subtitleOf(app, english.id)).correction.method, null);
   assert.equal((await app.remove(`/api/jobs/${job.id}`, { Origin: app.base })).status, 200);
 });
@@ -483,22 +540,23 @@ test('the store is written only when something changed, and a failed write chang
   assert.deepEqual(await subtitleOf(app, english.id), before);
 });
 
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+for (const signal of SIGNALS) {
   test(`${signal} stops the jobs and exits`, async (t) => {
     const dir = tempDir(t);
-    // Replaces the job runner, then runs server.js the way npm start does.
+    // Replaces the job runner, then runs the compiled server the way npm start does.
     const preload = path.join(dir, 'fake-jobs.js');
     const jobsFile = JSON.stringify(path.join(__dirname, '../src/jobs.js'));
     fs.writeFileSync(preload, `require.cache[${jobsFile}] = { id: ${jobsFile}, filename: ${jobsFile}, loaded: true,
       exports: { createJobs: () => ({ tools: async () => ({}), current: () => null,
         stopAll: () => require('node:fs').writeSync(1, 'STOPPED') }) } };`);
-    const child = spawn(process.execPath, ['-r', preload, path.join(__dirname, '../server.js')], {
+    const child = spawn(process.execPath, ['-r', preload, path.join(__dirname, '../src/server.js')], {
       env: { ...process.env, PORT: String(await freePort()), SUBSYNC_DATA: dir },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     t.after(() => child.kill('SIGKILL'));
     let output = '';
-    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stdout.on('data', (chunk: Buffer) => { output += chunk; });
     while (!output.includes('SubSync is running')) await once(child.stdout, 'data');
     child.kill(signal);
     const [code] = await once(child, 'close');
@@ -525,9 +583,9 @@ test('repeating the same timing keeps the undo step', async (t) => {
   await app.post(`${base}/nudge`, { seconds: -0.5 });
   await app.post(`${base}/one-point`, { cue: 1, heard: 12 });
   const first = (await subtitleOf(app, english.id)).correction;
-  const again = (await (await app.post(`${base}/one-point`, { cue: 1, heard: 12 })).json()).correction;
+  const again = (await read<SubtitleView>(await app.post(`${base}/one-point`, { cue: 1, heard: 12 }))).correction;
   assert.equal(again.revision, first.revision);
-  assert.equal((await (await app.post(`${base}/undo`, {})).json()).correction.b, -0.5);
+  assert.equal((await read<SubtitleView>(await app.post(`${base}/undo`, {}))).correction.b, -0.5);
 });
 
 test('subtitles still work when the data folder cannot be written', async (t) => {
@@ -559,13 +617,13 @@ test('lines pushed before the start are left out, and come back', async (t) => {
   const app = await startApp(t, tempDir(t));
   const [english] = await listed(app);
   await app.post(`/api/subtitles/${english.id}/nudge`, { seconds: -5 });
-  assert.equal(((await (await app.get(english.url)).text()).match(/-->/g)).length, 1);
+  assert.equal((await (await app.get(english.url)).text()).match(/-->/g)?.length, 1);
   await app.post(`/api/subtitles/${english.id}/nudge`, { seconds: 5 });
   assert.equal(await (await app.get(english.url)).text(), SRT);
 });
 
 test('redirects to unsafe addresses are refused', async () => {
-  const redirectTo = (target) => createSource({
+  const redirectTo = (target: string) => createSource({
     fetch: async (url) => (url === 'https://a.test/1'
       ? new Response(null, { status: 302, headers: { Location: target } }) : new Response(SRT)),
   }).download('https://a.test/1', 'eng');
