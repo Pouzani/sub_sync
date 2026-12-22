@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>SubSync</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" type="module"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>SubSync</h1>
+      <p id="offline" class="notice error" role="alert" hidden>SubSync is not running. Start it again in the terminal. This page reconnects by itself.</p>
+    </header>
+
+    <p id="loading">Loading…</p>
+
+    <section id="empty" hidden>
+      <h2>No video yet</h2>
+      <p>Add SubSync to Stremio once, then play a film or episode. It appears here by itself.</p>
+      <ol>
+        <li>Copy this address.
+          <div class="copy">
+            <input id="address" type="text" readonly aria-label="Addon address">
+            <button id="copy" type="button">Copy</button>
+          </div>
+        </li>
+        <li>In Stremio, open Addons and choose Add addon.</li>
+        <li>Paste the address and install.</li>
+      </ol>
+    </section>
+
+    <div id="ready" hidden>
+      <section aria-labelledby="video-name">
+        <h2 id="video-name"></h2>
+        <p id="filename" class="muted"></p>
+        <p id="source-error" class="notice error" hidden></p>
+
+        <p id="no-subtitles" hidden>No English, French or Arabic subtitles were found for this video.</p>
+        <div id="picker">
+          <label for="subtitle">Subtitle</label>
+          <select id="subtitle"></select>
+          <p id="in-use" class="muted"></p>
+        </div>
+      </section>
+
+      <div id="controls">
+        <section class="readout" aria-label="Current timing">
+          <p id="offset"></p>
+          <p id="speed" class="muted"></p>
+          <p id="release-warning" class="notice warn" hidden>This timing was saved for a different release of this video. Check it, or reset it.</p>
+          <p id="refresh" class="notice" hidden></p>
+        </section>
+
+        <section id="auto" aria-labelledby="auto-title">
+          <h3 id="auto-title">Auto-sync</h3>
+          <p class="muted">Listens to the video and matches the subtitle to the speech.</p>
+          <p id="auto-live" class="visually-hidden" role="status"></p>
+
+          <div id="auto-running" class="panel" role="group" aria-label="Auto-sync progress" tabindex="-1" hidden>
+            <p class="stage"><strong id="auto-stage"></strong> <span id="auto-percent"></span></p>
+            <progress id="auto-progress" max="1" aria-labelledby="auto-stage"></progress>
+            <p id="auto-running-for" class="muted"></p>
+            <button id="auto-cancel" type="button">Cancel</button>
+          </div>
+
+          <div id="auto-result" class="panel" role="group" aria-labelledby="auto-result-title" tabindex="-1" hidden>
+            <p><strong id="auto-result-title"></strong></p>
+            <p id="auto-result-for" class="muted"></p>
+            <p id="auto-result-text"></p>
+            <p id="auto-result-speed" class="muted"></p>
+            <p id="auto-result-next"></p>
+            <button id="auto-undo" type="button">Undo auto-sync</button>
+          </div>
+
+          <p id="message-auto" class="message" role="status" tabindex="-1"></p>
+
+          <div id="auto-missing" class="notice" hidden>
+            <p>Auto-sync is not ready yet. SubSync installs what it needs by itself, and this turns on when it is done.</p>
+            <ul>
+              <li id="missing-ffsubsync">ffsubsync is still missing.</li>
+              <li id="missing-ffmpeg">ffmpeg is still missing. It can take several minutes.</li>
+            </ul>
+            <p>The terminal window shows the progress. If it stopped there, press Control+C and run <code>npm start</code> again. The manual tools below work meanwhile.</p>
+          </div>
+
+          <form id="auto-form" autocomplete="off" novalidate>
+            <fieldset id="auto-fields">
+              <legend class="visually-hidden">Start auto-sync</legend>
+              <label for="link">Stream link</label>
+              <div class="copy">
+                <input id="link" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="link-error link-help">
+                <button id="auto-start" type="submit">Start</button>
+              </div>
+              <p id="link-error" class="field-error" role="status"></p>
+              <div id="link-help" class="muted">
+                <p>In Stremio, choose “Copy stream link” from the stream’s menu or the player’s options menu, not the magnet link. For torrents, keep Stremio open.</p>
+                <p>This reads the whole video, so a large file takes time and data.</p>
+              </div>
+              <details id="track-details">
+                <summary>Audio track</summary>
+                <label for="track">Track number</label>
+                <input id="track" type="text" inputmode="numeric" autocomplete="off" placeholder="1" aria-describedby="track-error track-help">
+                <p id="track-error" class="field-error" role="status"></p>
+                <p id="track-help" class="muted after">Leave this empty to use the first track. Try 2 or higher if the first one is a commentary or has little speech.</p>
+              </details>
+            </fieldset>
+          </form>
+        </section>
+
+        <section aria-labelledby="nudge-title">
+          <h3 id="nudge-title">Nudge</h3>
+          <div class="nudge">
+            <div role="group" aria-labelledby="earlier">
+              <p id="earlier">Text is late: show it earlier</p>
+              <button type="button" data-nudge="-1" aria-label="1 second earlier">−1 s</button>
+              <button type="button" data-nudge="-0.1" aria-label="0.1 seconds earlier">−0.1 s</button>
+            </div>
+            <div role="group" aria-labelledby="later">
+              <p id="later">Text is early: show it later</p>
+              <button type="button" data-nudge="0.1" aria-label="0.1 seconds later">+0.1 s</button>
+              <button type="button" data-nudge="1" aria-label="1 second later">+1 s</button>
+            </div>
+          </div>
+          <p id="message-nudge" class="message" role="status" tabindex="-1"></p>
+        </section>
+
+        <section aria-labelledby="match-title">
+          <h3 id="match-title">Match lines</h3>
+          <p class="muted">Find a line you heard and type the time Stremio showed at that moment. One line fixes a constant offset. Add a second line if the text drifts through the video.</p>
+          <div id="cues-error" class="notice error" role="status" hidden>
+            <p id="cues-error-text"></p>
+            <button id="cues-retry" type="button">Try again</button>
+          </div>
+          <form id="match-form" autocomplete="off" novalidate>
+            <fieldset id="line-1" class="line">
+              <legend id="legend-1">Line</legend>
+              <div id="finder-1" class="finder">
+                <label for="search-1">Find the line you heard</label>
+                <input id="search-1" type="text" dir="auto" autocomplete="off" spellcheck="false" placeholder="Type a few words" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="list-1" aria-describedby="search-error-1">
+                <div id="popup-1" class="popup" hidden>
+                  <ul id="list-1" role="listbox" aria-label="Subtitle lines" tabindex="-1"></ul>
+                  <p id="count-1" class="muted" role="status"></p>
+                </div>
+              </div>
+              <div id="picked-1" class="picked" hidden>
+                <p><span id="picked-time-1" class="cue-time"></span> <span id="picked-text-1" class="cue-text" dir="auto"></span></p>
+                <button id="change-1" type="button" aria-label="Change the line" aria-describedby="search-error-1">Change</button>
+              </div>
+              <p id="search-error-1" class="field-error" hidden></p>
+              <label for="heard-1">Time Stremio showed</label>
+              <input id="heard-1" class="time" type="text" autocomplete="off" spellcheck="false" placeholder="23:45" aria-describedby="heard-error-1">
+              <p id="heard-error-1" class="field-error" hidden></p>
+            </fieldset>
+            <fieldset id="line-2" class="line" hidden>
+              <legend>Second line</legend>
+              <p class="muted">Choose two lines far apart, one near the start and one near the end.</p>
+              <div id="finder-2" class="finder">
+                <label for="search-2">Find the line you heard</label>
+                <input id="search-2" type="text" dir="auto" autocomplete="off" spellcheck="false" placeholder="Type a few words" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="list-2" aria-describedby="search-error-2">
+                <div id="popup-2" class="popup" hidden>
+                  <ul id="list-2" role="listbox" aria-label="Subtitle lines" tabindex="-1"></ul>
+                  <p id="count-2" class="muted" role="status"></p>
+                </div>
+              </div>
+              <div id="picked-2" class="picked" hidden>
+                <p><span id="picked-time-2" class="cue-time"></span> <span id="picked-text-2" class="cue-text" dir="auto"></span></p>
+                <button id="change-2" type="button" aria-label="Change the line" aria-describedby="search-error-2">Change</button>
+              </div>
+              <p id="search-error-2" class="field-error" hidden></p>
+              <label for="heard-2">Time Stremio showed</label>
+              <input id="heard-2" class="time" type="text" autocomplete="off" spellcheck="false" placeholder="23:45" aria-describedby="heard-error-2">
+              <p id="heard-error-2" class="field-error" hidden></p>
+              <button id="remove-line" type="button" class="quiet">Remove second line</button>
+            </fieldset>
+            <div class="actions">
+              <button id="match" type="submit">Match this line</button>
+              <button id="add-line" type="button" class="quiet">Add a second line</button>
+            </div>
+          </form>
+          <p id="message-match" class="message" role="status" tabindex="-1"></p>
+          <p class="muted after">Stremio’s clock shows whole seconds, so finish with a nudge. Times in the list are from the original subtitle.</p>
+        </section>
+
+        <section aria-label="Undo and reset">
+          <div class="actions">
+            <button id="undo" type="button" class="quiet">Undo last change</button>
+            <button id="reset" type="button" class="quiet">Reset to original</button>
+          </div>
+          <p id="message-reset" class="message" role="status" tabindex="-1"></p>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

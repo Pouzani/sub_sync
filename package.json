@@ -1,0 +1,16 @@
+{
+  "name": "subsync",
+  "version": "0.2.0",
+  "description": "Local Stremio addon that fixes out-of-sync subtitles",
+  "private": true,
+  "main": "start.js",
+  "scripts": {
+    "start": "node start.js",
+    "test": "node --test test/*.test.js test/qa/*.test.js"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "express": "^4.22.1",
+    "stremio-addon-sdk": "1.6.10"
+  }
+}
